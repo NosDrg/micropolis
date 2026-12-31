@@ -3,17 +3,17 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Micropolis v3 — Live Visualizer</title>
+<title>Micropolis v3 — Interactive Visualizer</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     background: #0f1419; color: #e6edf3;
-    display: flex; height: 100vh; overflow: hidden;
+    display: flex; height: 100vh; overflow: hidden; user-select: none;
   }
   #sidebar {
-    width: 280px; background: #161b22; border-right: 1px solid #30363d;
-    display: flex; flex-direction: column; gap: 12px; padding: 14px;
+    width: 290px; background: #161b22; border-right: 1px solid #30363d;
+    display: flex; flex-direction: column; gap: 10px; padding: 12px;
     overflow-y: auto; flex-shrink: 0;
   }
   h1 { font-size: 16px; font-weight: 700; color: #58a6ff; letter-spacing: 0.3px; }
@@ -24,44 +24,111 @@
   .stat span:first-child { font-size: 10px; color: #8b949e; }
   .stat span:last-child { font-weight: 600; font-size: 13px; }
   .btn-row { display: flex; gap: 6px; flex-wrap: wrap; }
-  button, select {
+  button, select, input[type="number"] {
     background: #21262d; color: #e6edf3; border: 1px solid #30363d;
-    border-radius: 6px; padding: 6px 10px; font-size: 12px; cursor: pointer;
+    border-radius: 6px; padding: 6px 9px; font-size: 12px;
   }
+  button { cursor: pointer; }
   button:hover { background: #30363d; }
+  button.active { background: #1f6feb; border-color: #58a6ff; color: #fff; }
   button.primary { background: #1f6feb; border-color: #388bfd; }
   button.primary:hover { background: #388bfd; }
   button.danger { background: #da3633; border-color: #f85149; }
   button.danger:hover { background: #f85149; }
-  select { width: 100%; }
+  select, input[type="number"] { width: 100%; }
+  .field { margin-top: 6px; }
+  .field label { font-size: 11px; color: #8b949e; display: block; margin-bottom: 3px; }
   #canvas-wrap { flex: 1; position: relative; background: #0b0f14; overflow: hidden; }
-  canvas { display: block; width: 100%; height: 100%; cursor: grab; }
-  canvas:active { cursor: grabbing; }
+  canvas { display: block; width: 100%; height: 100%; }
   #status-bar {
-    position: absolute; bottom: 10px; left: 10px; background: rgba(13,17,23,0.85);
+    position: absolute; bottom: 10px; left: 10px; background: rgba(13,17,23,0.88);
     border: 1px solid #30363d; border-radius: 6px; padding: 5px 10px; font-size: 11px; color: #8b949e;
   }
+  #toast {
+    position: absolute; bottom: 10px; right: 10px; background: rgba(22,27,34,0.95);
+    border: 1px solid #30363d; border-radius: 6px; padding: 7px 12px; font-size: 12px;
+    opacity: 0; pointer-events: none; transition: opacity 0.2s ease; max-width: 340px;
+  }
+  #toast.show { opacity: 1; }
+  #toast.err { border-color: #f85149; color: #ff7b72; }
+  #toast.ok { border-color: #3fb950; color: #7ee787; }
   .warn { color: #f85149; }
-  .ok { color: #3fb950; }
+  .ok-txt { color: #3fb950; }
 </style>
 </head>
 <body>
   <aside id="sidebar">
     <h1>Micropolis v3</h1>
+
     <div class="section">
-      <h2>Controls</h2>
+      <h2>Tools</h2>
+      <div class="btn-row" id="modeBtns">
+        <button data-mode="inspect" class="active" onclick="setMode('inspect')">Inspect</button>
+        <button data-mode="build" onclick="setMode('build')">Build</button>
+        <button data-mode="road" onclick="setMode('road')">Road</button>
+        <button data-mode="bulldoze" onclick="setMode('bulldoze')">Bulldoze</button>
+      </div>
+
+      <div id="buildPalette" style="display:none">
+        <div class="field">
+          <label>Building Kind</label>
+          <select id="buildKind" onchange="onBuildKindChange()">
+            <option value="ZoneR">ZoneR (6–24m, 1–30F)</option>
+            <option value="ZoneC">ZoneC (6–24m, 1–30F)</option>
+            <option value="ZoneI">ZoneI (6–24m, 1–30F)</option>
+            <option value="Park">Park (4–48m, 1F)</option>
+            <option value="School">School (8–20m, 1–4F)</option>
+            <option value="FireStation">FireStation (8–20m, 1–4F)</option>
+            <option value="PowerPlant">PowerPlant (12×12m)</option>
+            <option value="WaterPump">WaterPump (6×6m)</option>
+            <option value="WaterTower">WaterTower (4×4m)</option>
+            <option value="FireHydrant">FireHydrant (1×1m)</option>
+            <option value="HydroDam">HydroDam (4–8×8–48m)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Floors</label>
+          <input id="buildFloors" type="number" min="1" max="30" value="3" />
+        </div>
+      </div>
+
+      <div id="roadPalette" style="display:none">
+        <div class="field">
+          <label>Road / Bridge Kind</label>
+          <select id="roadKind" onchange="onRoadKindChange()">
+            <option value="Road">Road (width 4m)</option>
+            <option value="Avenue">Avenue (width 8m)</option>
+            <option value="Highway">Highway (width 12m)</option>
+            <option value="Bridge">Bridge (4 / 8 / 12m, max 96m)</option>
+          </select>
+        </div>
+        <div class="field" id="bridgeWidthWrap" style="display:none">
+          <label>Bridge Width</label>
+          <select id="bridgeWidth">
+            <option value="4">4m</option>
+            <option value="8">8m</option>
+            <option value="12">12m</option>
+          </select>
+        </div>
+      </div>
+    </div>
+
+    <div class="section">
+      <h2>Simulation</h2>
       <div class="btn-row" style="margin-bottom:8px">
         <button onclick="sendStep(1)">Step +1</button>
         <button onclick="sendStep(10)">Step +10</button>
         <button id="playBtn" class="primary" onclick="togglePlay()">Play</button>
         <button onclick="resetView()">Reset View</button>
       </div>
-      <label style="font-size:11px;color:#8b949e;display:block;margin-bottom:4px">CoarseGrid Heatmap (8x8)</label>
-      <select id="heatmapSelect" onchange="render()">
-        <option value="none">None</option>
-        <option value="pollution">Pollution</option>
-        <option value="land_value">Land Value</option>
-      </select>
+      <div class="field" style="margin-top:0">
+        <label>CoarseGrid Heatmap (8×8)</label>
+        <select id="heatmapSelect" onchange="render()">
+          <option value="none">None</option>
+          <option value="pollution">Pollution</option>
+          <option value="land_value">Land Value</option>
+        </select>
+      </div>
     </div>
 
     <div class="section">
@@ -81,7 +148,8 @@
 
   <main id="canvas-wrap">
     <canvas id="map"></canvas>
-    <div id="status-bar">Drag to pan · Scroll to zoom · Click a building to inspect</div>
+    <div id="status-bar">Right/middle-drag to pan · Scroll to zoom · Esc returns to Inspect</div>
+    <div id="toast"></div>
   </main>
 
 <script>
@@ -93,14 +161,148 @@ const COLORS = {
   Park: '#238636', School: '#bc8cff', FireStation: '#ff4d4f'
 };
 
+const FIXED_SIZES = {
+  FireHydrant: [1, 1], WaterTower: [4, 4], WaterPump: [6, 6], PowerPlant: [12, 12]
+};
+
+const MAX_FLOORS = {
+  ZoneR: 30, ZoneC: 30, ZoneI: 30, School: 4, FireStation: 4
+};
+
 let terrain = null, snapshot = null, summary = null;
 let camX = 0, camY = 0, zoom = 3;
-let dragging = false, dragStartX = 0, dragStartY = 0, camStartX = 0, camStartY = 0;
-let playing = false, playTimer = null;
+let mode = 'inspect';
+let panning = false, panStartX = 0, panStartY = 0, camStartX = 0, camStartY = 0;
+let drawing = false, dragStartTile = null, hoverTile = null, ghostRect = null;
+let playing = false, playTimer = null, toastTimer = null;
 let selectedId = null;
 
 const canvas = document.getElementById('map');
 const ctx = canvas.getContext('2d');
+
+function showToast(msg, type = 'ok') {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.className = 'show ' + type;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.className = ''; }, 2600);
+}
+
+function setMode(m) {
+  mode = m;
+  drawing = false; dragStartTile = null; ghostRect = null;
+  document.querySelectorAll('#modeBtns button').forEach(b => {
+    b.classList.toggle('active', b.dataset.mode === m);
+  });
+  document.getElementById('buildPalette').style.display = m === 'build' ? 'block' : 'none';
+  document.getElementById('roadPalette').style.display = m === 'road' ? 'block' : 'none';
+  canvas.style.cursor = m === 'inspect' ? 'grab' : 'crosshair';
+  onBuildKindChange();
+  render();
+}
+
+function onBuildKindChange() {
+  const kind = document.getElementById('buildKind').value;
+  const maxF = MAX_FLOORS[kind] || 1;
+  const inp = document.getElementById('buildFloors');
+  inp.max = maxF;
+  inp.disabled = maxF === 1;
+  if (maxF === 1) inp.value = 1;
+  else inp.value = Math.max(1, Math.min(maxF, parseInt(inp.value, 10) || 1));
+}
+
+function onRoadKindChange() {
+  const kind = document.getElementById('roadKind').value;
+  document.getElementById('bridgeWidthWrap').style.display = kind === 'Bridge' ? 'block' : 'none';
+}
+
+function getRoadWidth(kind) {
+  if (kind === 'Road') return 4;
+  if (kind === 'Avenue') return 8;
+  if (kind === 'Highway') return 12;
+  return parseInt(document.getElementById('bridgeWidth').value, 10) || 4;
+}
+
+function validateFootprint(kind, x, y, w, h, floors) {
+  if (!terrain) return 'Map not loaded';
+  if (x < 0 || y < 0 || x + w > terrain.width || y + h > terrain.height) return 'Out of map bounds';
+  if (w < 1 || h < 1 || floors < 1) return 'Invalid dimensions';
+  const mn = Math.min(w, h), mx = Math.max(w, h);
+  if (FIXED_SIZES[kind]) {
+    const [fw, fh] = FIXED_SIZES[kind];
+    if (w !== fw || h !== fh || floors !== 1) return `${kind} must be ${fw}×${fh}m (1F)`;
+    return null;
+  }
+  if (kind === 'Road') return (mn === 4 && floors === 1) ? null : 'Road width must be 4m';
+  if (kind === 'Avenue') return (mn === 8 && floors === 1) ? null : 'Avenue width must be 8m';
+  if (kind === 'Highway') return (mn === 12 && floors === 1) ? null : 'Highway width must be 12m';
+  if (kind === 'Bridge') return ([4, 8, 12].includes(mn) && mx <= 96 && floors === 1) ? null : 'Bridge must be 4/8/12m wide, max 96m long';
+  if (['ZoneR', 'ZoneC', 'ZoneI'].includes(kind)) {
+    return (w >= 6 && w <= 24 && h >= 6 && h <= 24 && floors >= 1 && floors <= 30) ? null : `${kind} must be 6–24m × 6–24m (1–30F)`;
+  }
+  if (kind === 'Park') return (w >= 4 && w <= 48 && h >= 4 && h <= 48 && floors === 1) ? null : 'Park must be 4–48m × 4–48m';
+  if (['School', 'FireStation'].includes(kind)) {
+    return (w >= 8 && w <= 20 && h >= 8 && h <= 20 && floors >= 1 && floors <= 4) ? null : `${kind} must be 8–20m × 8–20m (1–4F)`;
+  }
+  if (kind === 'HydroDam') return (mn >= 4 && mn <= 8 && mx >= 8 && mx <= 48 && floors === 1) ? null : 'HydroDam must be 4–8m × 8–48m';
+  return null;
+}
+
+function screenToTile(e) {
+  const rect = canvas.getBoundingClientRect();
+  return {
+    tx: Math.floor((e.clientX - rect.left - camX) / zoom),
+    ty: Math.floor((e.clientY - rect.top - camY) / zoom)
+  };
+}
+
+function computeGhost() {
+  if (!hoverTile) return null;
+  if (mode === 'build') {
+    const kind = document.getElementById('buildKind').value;
+    const maxF = MAX_FLOORS[kind] || 1;
+    const floors = Math.max(1, Math.min(maxF, parseInt(document.getElementById('buildFloors').value, 10) || 1));
+    if (FIXED_SIZES[kind]) {
+      const [fw, fh] = FIXED_SIZES[kind];
+      const err = validateFootprint(kind, hoverTile.tx, hoverTile.ty, fw, fh, 1);
+      return { kind, x: hoverTile.tx, y: hoverTile.ty, w: fw, h: fh, floors: 1, err };
+    }
+    if (drawing && dragStartTile) {
+      const x = Math.min(dragStartTile.tx, hoverTile.tx);
+      const y = Math.min(dragStartTile.ty, hoverTile.ty);
+      const w = Math.abs(hoverTile.tx - dragStartTile.tx) + 1;
+      const h = Math.abs(hoverTile.ty - dragStartTile.ty) + 1;
+      const err = validateFootprint(kind, x, y, w, h, floors);
+      return { kind, x, y, w, h, floors, err };
+    }
+    return null;
+  }
+  if (mode === 'road') {
+    const kind = document.getElementById('roadKind').value;
+    const rw = getRoadWidth(kind);
+    if (drawing && dragStartTile) {
+      const dx = hoverTile.tx - dragStartTile.tx;
+      const dy = hoverTile.ty - dragStartTile.ty;
+      let x, y, w, h;
+      if (Math.abs(dx) >= Math.abs(dy)) {
+        x = Math.min(dragStartTile.tx, hoverTile.tx);
+        y = dragStartTile.ty;
+        w = Math.abs(dx) + 1;
+        h = rw;
+      } else {
+        x = dragStartTile.tx;
+        y = Math.min(dragStartTile.ty, hoverTile.ty);
+        w = rw;
+        h = Math.abs(dy) + 1;
+      }
+      const err = validateFootprint(kind, x, y, w, h, 1);
+      return { kind, x, y, w, h, floors: 1, err };
+    }
+    const err = validateFootprint(kind, hoverTile.tx, hoverTile.ty, rw, rw, 1);
+    return { kind, x: hoverTile.tx, y: hoverTile.ty, w: rw, h: rw, floors: 1, err };
+  }
+  return null;
+}
 
 function resize() {
   canvas.width = canvas.parentElement.clientWidth;
@@ -127,16 +329,15 @@ async function init() {
   updateHUD();
 }
 
-async function postCommand(cmd) {
+async function postCommand(cmd, okMsg = null) {
   const res = await fetch('/api/command', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(cmd)
   });
   const data = await res.json();
   snapshot = data.snapshot; summary = data.summary;
-  if (!data.ok && data.error) {
-    document.getElementById('status-bar').textContent = 'Error: ' + data.error;
-  }
+  if (!data.ok && data.error) showToast(data.error, 'err');
+  else if (okMsg) showToast(okMsg, 'ok');
   updateHUD();
   updateInspector();
   render();
@@ -147,18 +348,15 @@ function sendStep(ticks) { postCommand({ Step: { ticks } }); }
 function togglePlay() {
   playing = !playing;
   document.getElementById('playBtn').textContent = playing ? 'Pause' : 'Play';
-  if (playing) {
-    playTimer = setInterval(() => { if (playing) sendStep(1); }, 180);
-  } else {
-    clearInterval(playTimer);
-  }
+  if (playing) playTimer = setInterval(() => { if (playing) sendStep(1); }, 180);
+  else clearInterval(playTimer);
 }
 
 function upgradeSelected() {
   if (!selectedId || !snapshot) return;
   const b = snapshot.buildings.find(x => x.id === selectedId);
   if (!b) return;
-  postCommand({ UpgradeFloors: { building_id: b.id, target_floors: b.floors + 1 } });
+  postCommand({ UpgradeFloors: { building_id: b.id, target_floors: b.floors + 1 } }, `Upgraded #${b.id} to ${b.floors + 1}F`);
 }
 
 function bulldozeSelected() {
@@ -166,7 +364,7 @@ function bulldozeSelected() {
   const b = snapshot.buildings.find(x => x.id === selectedId);
   if (!b) return;
   selectedId = null;
-  postCommand({ Bulldoze: { x: b.x, y: b.y } });
+  postCommand({ Bulldoze: { x: b.x, y: b.y } }, `Bulldozed ${b.kind}`);
 }
 
 function updateHUD() {
@@ -197,8 +395,8 @@ function updateInspector() {
   const rows = [
     ['ID', '#' + b.id], ['Kind', b.kind],
     ['Footprint', `${b.w}×${b.h}m`], ['Floors', b.floors + 'F'],
-    ['Power', b.powered ? '<span class="ok">ON</span>' : '<span class="warn">OFF</span>'],
-    ['Water', b.watered ? '<span class="ok">ON</span>' : '<span class="warn">OFF</span>']
+    ['Power', b.powered ? '<span class="ok-txt">ON</span>' : '<span class="warn">OFF</span>'],
+    ['Water', b.watered ? '<span class="ok-txt">ON</span>' : '<span class="warn">OFF</span>']
   ];
   document.getElementById('b-info').innerHTML = rows.map(
     ([k, v]) => `<div class="stat"><span>${k}</span><span>${v}</span></div>`
@@ -231,17 +429,17 @@ function render() {
   }
 
   // 3. Optional CoarseGrid heatmap
-  const mode = document.getElementById('heatmapSelect').value;
-  if (mode !== 'none') {
+  const hmode = document.getElementById('heatmapSelect').value;
+  if (hmode !== 'none') {
     const cl = snapshot.coarse_layers;
-    const arr = mode === 'pollution' ? cl.pollutions : cl.land_values;
+    const arr = hmode === 'pollution' ? cl.pollutions : cl.land_values;
     for (let cy = 0; cy < cl.coarse_h; cy++) {
       for (let cx = 0; cx < cl.coarse_w; cx++) {
         const v = arr[cy * cl.coarse_w + cx];
-        if (mode === 'pollution' && v > 0) {
+        if (hmode === 'pollution' && v > 0) {
           ctx.fillStyle = `rgba(248, 81, 73, ${Math.min(0.7, v / 120)})`;
           ctx.fillRect(cx * cl.chunk_size, cy * cl.chunk_size, cl.chunk_size, cl.chunk_size);
-        } else if (mode === 'land_value') {
+        } else if (hmode === 'land_value') {
           ctx.fillStyle = `rgba(63, 185, 80, ${Math.min(0.6, v / 200)})`;
           ctx.fillRect(cx * cl.chunk_size, cy * cl.chunk_size, cl.chunk_size, cl.chunk_size);
         }
@@ -250,8 +448,14 @@ function render() {
   }
 
   // 4. Multi-tile Buildings
+  let hoveredBuilding = null;
+  if (mode === 'bulldoze' && hoverTile) {
+    hoveredBuilding = snapshot.buildings.find(
+      b => hoverTile.tx >= b.x && hoverTile.tx < b.x + b.w && hoverTile.ty >= b.y && hoverTile.ty < b.y + b.h
+    );
+  }
+
   for (const b of snapshot.buildings) {
-    // 2.5D shadow offset proportional to floors
     if (b.floors > 1) {
       const off = Math.min(4, b.floors * 0.35);
       ctx.fillStyle = 'rgba(0,0,0,0.45)';
@@ -260,11 +464,17 @@ function render() {
     ctx.fillStyle = COLORS[b.kind] || '#c9d1d9';
     ctx.fillRect(b.x, b.y, b.w, b.h);
 
-    // Warning border if unpowered/unwatered zone or service
     const needsUtil = ['ZoneR','ZoneC','ZoneI','School','FireStation'].includes(b.kind);
     if (needsUtil && (!b.powered || !b.watered)) {
       ctx.strokeStyle = '#f85149';
       ctx.lineWidth = Math.max(0.4, 1 / zoom);
+      ctx.strokeRect(b.x, b.y, b.w, b.h);
+    }
+    if (hoveredBuilding && b.id === hoveredBuilding.id) {
+      ctx.fillStyle = 'rgba(248, 81, 73, 0.45)';
+      ctx.fillRect(b.x, b.y, b.w, b.h);
+      ctx.strokeStyle = '#ff7b72';
+      ctx.lineWidth = Math.max(0.6, 2 / zoom);
       ctx.strokeRect(b.x, b.y, b.w, b.h);
     }
     if (b.id === selectedId) {
@@ -281,34 +491,104 @@ function render() {
     }
   }
 
+  // 5. Ghost Preview for Build / Road
+  ghostRect = computeGhost();
+  if (ghostRect) {
+    const valid = !ghostRect.err;
+    ctx.fillStyle = valid ? 'rgba(63, 185, 80, 0.35)' : 'rgba(248, 81, 73, 0.38)';
+    ctx.fillRect(ghostRect.x, ghostRect.y, ghostRect.w, ghostRect.h);
+    ctx.strokeStyle = valid ? '#3fb950' : '#f85149';
+    ctx.lineWidth = Math.max(0.5, 1.5 / zoom);
+    ctx.strokeRect(ghostRect.x, ghostRect.y, ghostRect.w, ghostRect.h);
+
+    ctx.fillStyle = '#ffffff';
+    ctx.font = `bold ${Math.max(3, 11 / zoom)}px sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const label = `${ghostRect.w}×${ghostRect.h}` + (ghostRect.floors > 1 ? ` ${ghostRect.floors}F` : '');
+    ctx.fillText(label, ghostRect.x + ghostRect.w / 2, ghostRect.y + ghostRect.h / 2);
+  }
+
   ctx.restore();
 }
 
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+
 canvas.addEventListener('mousedown', e => {
-  dragging = true; dragStartX = e.clientX; dragStartY = e.clientY;
-  camStartX = camX; camStartY = camY;
+  if (e.button === 1 || e.button === 2 || (e.button === 0 && mode === 'inspect')) {
+    panning = true; panStartX = e.clientX; panStartY = e.clientY;
+    camStartX = camX; camStartY = camY;
+    return;
+  }
+  if (e.button !== 0) return;
+  const t = screenToTile(e);
+  hoverTile = t;
+
+  if (mode === 'bulldoze') {
+    if (terrain && t.tx >= 0 && t.ty >= 0 && t.tx < terrain.width && t.ty < terrain.height) {
+      postCommand({ Bulldoze: { x: t.tx, y: t.ty } }, 'Bulldozed');
+    }
+    return;
+  }
+  if (mode === 'build') {
+    const kind = document.getElementById('buildKind').value;
+    if (FIXED_SIZES[kind]) {
+      const g = computeGhost();
+      if (g && !g.err) {
+        postCommand({ Build: { x: g.x, y: g.y, w: g.w, h: g.h, floors: 1, kind: g.kind } }, `Built ${g.kind}`);
+      } else if (g && g.err) {
+        showToast(g.err, 'err');
+      }
+      return;
+    }
+    drawing = true; dragStartTile = t; render();
+    return;
+  }
+  if (mode === 'road') {
+    drawing = true; dragStartTile = t; render();
+  }
 });
+
+window.addEventListener('mousemove', e => {
+  if (panning) {
+    camX = camStartX + (e.clientX - panStartX);
+    camY = camStartY + (e.clientY - panStartY);
+    render();
+    return;
+  }
+  hoverTile = screenToTile(e);
+  if (mode !== 'inspect') render();
+});
+
 window.addEventListener('mouseup', e => {
-  if (dragging && Math.hypot(e.clientX - dragStartX, e.clientY - dragStartY) < 4) {
-    // Click to inspect building
-    const rect = canvas.getBoundingClientRect();
-    const wx = (e.clientX - rect.left - camX) / zoom;
-    const wy = (e.clientY - rect.top - camY) / zoom;
-    if (snapshot) {
-      const hit = snapshot.buildings.find(b => wx >= b.x && wx < b.x + b.w && wy >= b.y && wy < b.y + b.h);
-      selectedId = hit ? hit.id : null;
-      updateInspector();
+  if (panning) {
+    if (e.button === 0 && mode === 'inspect' && Math.hypot(e.clientX - panStartX, e.clientY - panStartY) < 4) {
+      const t = screenToTile(e);
+      if (snapshot) {
+        const hit = snapshot.buildings.find(b => t.tx >= b.x && t.tx < b.x + b.w && t.ty >= b.y && t.ty < b.y + b.h);
+        selectedId = hit ? hit.id : null;
+        updateInspector();
+        render();
+      }
+    }
+    panning = false;
+    return;
+  }
+  if (drawing) {
+    const g = computeGhost();
+    drawing = false; dragStartTile = null;
+    if (g && !g.err) {
+      postCommand(
+        { Build: { x: g.x, y: g.y, w: g.w, h: g.h, floors: g.floors, kind: g.kind } },
+        `Built ${g.kind} (${g.w}×${g.h}m)`
+      );
+    } else if (g && g.err) {
+      showToast(g.err, 'err');
       render();
     }
   }
-  dragging = false;
 });
-window.addEventListener('mousemove', e => {
-  if (!dragging) return;
-  camX = camStartX + (e.clientX - dragStartX);
-  camY = camStartY + (e.clientY - dragStartY);
-  render();
-});
+
 canvas.addEventListener('wheel', e => {
   e.preventDefault();
   const rect = canvas.getBoundingClientRect();
@@ -320,6 +600,10 @@ canvas.addEventListener('wheel', e => {
   zoom = nextZoom;
   render();
 }, { passive: false });
+
+window.addEventListener('keydown', e => {
+  if (e.key === 'Escape') setMode('inspect');
+});
 
 init();
 </script>
