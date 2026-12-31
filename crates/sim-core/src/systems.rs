@@ -29,6 +29,11 @@ pub fn hospital_radius(b: &Building) -> usize {
     HOSPITAL_BASE_RADIUS + ((b.w.max(b.h) as usize) / 2) + (b.floors as usize) * 4
 }
 
+#[inline]
+pub fn substation_radius(b: &Building) -> usize {
+    10 + (b.w.max(b.h) as usize)
+}
+
 pub fn is_zone_r_covered_by_hospital(world: &World, rb: &Building) -> bool {
     let rcx = rb.x + (rb.w as usize) / 2;
     let rcy = rb.y + (rb.h as usize) / 2;
@@ -60,6 +65,7 @@ fn is_power_conductive(kind: TileKind) -> bool {
         TileKind::PowerPlant
             | TileKind::HydroDam
             | TileKind::PowerLine
+            | TileKind::Substation
             | TileKind::WaterPump
             | TileKind::WaterTower
             | TileKind::ZoneR
@@ -343,13 +349,26 @@ pub fn update_power(world: &mut World) {
                         0
                     } else {
                         match nt.kind {
-                            TileKind::PowerLine | TileKind::PowerPlant | TileKind::HydroDam => {
-                                DROP_LINE
-                            }
+                            TileKind::PowerLine
+                            | TileKind::Substation
+                            | TileKind::PowerPlant
+                            | TileKind::HydroDam => DROP_LINE,
                             _ => DROP_ZONE,
                         }
                     };
-                    let nv = (v as u8).saturating_sub(drop);
+                    let mut nv = (v as u8).saturating_sub(drop);
+                    // Substation boosts live voltage back up to its health-scaled 100
+                    if nt.kind == TileKind::Substation {
+                        if let Some(sbid) = nt.building_id {
+                            let sbidx = id_to_bidx[sbid as usize];
+                            if sbidx != usize::MAX {
+                                let boosted = world.buildings[sbidx].scale_by_health(100) as u8;
+                                if boosted > nv {
+                                    nv = boosted;
+                                }
+                            }
+                        }
+                    }
                     if nv < MIN_VOLTAGE {
                         continue;
                     }
@@ -433,6 +452,62 @@ pub fn update_power(world: &mut World) {
                 0
             };
             b.powered = b.power_ratio >= 50;
+        }
+
+        // Powered Substations distribute power wirelessly to buildings within substation_radius
+        let mut active_subs: Vec<(usize, usize, usize, usize, usize, u8)> = Vec::new();
+        for &bidx in &comp_buildings {
+            let b = &world.buildings[bidx];
+            if b.kind == TileKind::Substation && b.powered && b.damage < 100 {
+                let rad = (substation_radius(b) * b.effective_ratio() as usize) / 100;
+                active_subs.push((b.x, b.y, b.w as usize, b.h as usize, rad, b.power_ratio));
+            }
+        }
+        if !active_subs.is_empty() {
+            for b in &mut world.buildings {
+                if b.power_ratio >= 100 || !is_power_conductive(b.kind) {
+                    continue;
+                }
+                let bx0 = b.x;
+                let by0 = b.y;
+                let bx1 = b.x + (b.w as usize);
+                let by1 = b.y + (b.h as usize);
+                for &(sx0, sy0, sw, sh, rad, sub_ratio) in &active_subs {
+                    let sx1 = sx0 + sw;
+                    let sy1 = sy0 + sh;
+                    let dx = if bx1 < sx0 {
+                        sx0 - bx1
+                    } else if sx1 < bx0 {
+                        bx0 - sx1
+                    } else {
+                        0
+                    };
+                    let dy = if by1 < sy0 {
+                        sy0 - by1
+                    } else if sy1 < by0 {
+                        by0 - sy1
+                    } else {
+                        0
+                    };
+                    if dx + dy <= rad {
+                        let tier = consumer_tier(b.kind) as usize;
+                        let delivered = tier_ratios[tier].min(sub_ratio);
+                        if delivered > b.power_ratio {
+                            b.power_ratio = delivered;
+                            b.powered = b.power_ratio >= 50;
+                            for ty in by0..by1 {
+                                for tx in bx0..bx1 {
+                                    let ti = ty * w + tx;
+                                    world.tiles[ti].voltage = 100;
+                                    world.tiles[ti].powered = b.powered;
+                                    dirty_power_tiles.push(ti);
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
         }
     }
 
@@ -1168,7 +1243,7 @@ fn compute_per_tick_budget(world: &World) -> (i64, i64) {
             TileKind::Highway => upkeep += 3,
             TileKind::Bridge => upkeep += 2,
             TileKind::FireHydrant => upkeep += 1,
-            TileKind::WaterTower => upkeep += 2,
+            TileKind::WaterTower | TileKind::Substation => upkeep += 2,
             TileKind::HydroDam => upkeep += 3,
             TileKind::School => upkeep += 4,
             TileKind::FireStation => upkeep += 5,

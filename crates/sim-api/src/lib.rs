@@ -574,6 +574,7 @@ impl Session {
                 | TileKind::FireStation
                 | TileKind::Hospital
                 | TileKind::GarbageFacility
+                | TileKind::Substation
                 | TileKind::WaterPump
                 | TileKind::WaterTower
         );

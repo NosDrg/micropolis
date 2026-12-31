@@ -2641,4 +2641,186 @@ mod tests {
         }
         assert_eq!(orig.to_json().unwrap(), reloaded.to_json().unwrap());
     }
+
+    #[test]
+    fn cross_country_powerline_and_substation_transmission() {
+        let mut w = World::new(64, 32, 901);
+        w.funds = 1_000_000;
+        // Remote PowerPlant at (0, 4, 12x12) and distant ZoneR at (36, 4, 8x8) separated by empty land
+        w.apply_command(Command::Build {
+            x: 0,
+            y: 4,
+            w: 12,
+            h: 12,
+            floors: 1,
+            kind: TileKind::PowerPlant,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 36,
+            y: 4,
+            w: 8,
+            h: 8,
+            floors: 2,
+            kind: TileKind::ZoneR,
+        })
+        .unwrap();
+
+        w.step(1);
+        assert_eq!(w.buildings[1].power_ratio, 0);
+        assert!(!w.buildings[1].powered);
+
+        // Connect with PowerLine (12..28, y=8, 16x1) + Substation (28, 6, 4x4) — still 4 empty tiles from ZoneR!
+        w.apply_command(Command::Build {
+            x: 12,
+            y: 8,
+            w: 16,
+            h: 1,
+            floors: 1,
+            kind: TileKind::PowerLine,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 28,
+            y: 6,
+            w: 4,
+            h: 4,
+            floors: 1,
+            kind: TileKind::Substation,
+        })
+        .unwrap();
+
+        w.step(1);
+        assert_eq!(w.buildings[1].power_ratio, 100);
+        assert!(w.buildings[1].powered);
+    }
+
+    #[test]
+    fn powerline_cut_invalidates_cache_and_drops_downstream_power() {
+        let mut w = World::new(64, 32, 902);
+        w.funds = 1_000_000;
+        w.apply_command(Command::Build {
+            x: 0,
+            y: 4,
+            w: 12,
+            h: 12,
+            floors: 1,
+            kind: TileKind::PowerPlant,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 12,
+            y: 8,
+            w: 6,
+            h: 1,
+            floors: 1,
+            kind: TileKind::PowerLine,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 18,
+            y: 8,
+            w: 1,
+            h: 1,
+            floors: 1,
+            kind: TileKind::PowerLine,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 19,
+            y: 8,
+            w: 9,
+            h: 1,
+            floors: 1,
+            kind: TileKind::PowerLine,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 28,
+            y: 6,
+            w: 4,
+            h: 4,
+            floors: 1,
+            kind: TileKind::Substation,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 36,
+            y: 4,
+            w: 8,
+            h: 8,
+            floors: 2,
+            kind: TileKind::ZoneR,
+        })
+        .unwrap();
+
+        w.step(1);
+        assert!(w.buildings.iter().find(|b| b.kind == TileKind::Substation).unwrap().powered);
+        assert!(w.buildings.iter().find(|b| b.kind == TileKind::ZoneR).unwrap().powered);
+
+        // Cut the middle PowerLine segment at (18, 8)
+        let pv_before = w.power_version;
+        w.apply_command(Command::Bulldoze { x: 18, y: 8 }).unwrap();
+        assert!(w.power_version > pv_before, "cutting PowerLine must bump power_version");
+
+        w.step(1);
+        let sub = w.buildings.iter().find(|b| b.kind == TileKind::Substation).unwrap();
+        let zr = w.buildings.iter().find(|b| b.kind == TileKind::ZoneR).unwrap();
+        assert_eq!(sub.power_ratio, 0);
+        assert_eq!(zr.power_ratio, 0);
+        assert!(!zr.powered);
+    }
+
+    #[test]
+    fn save_load_v3_determinism_powerline_and_substation() {
+        let mut orig = World::new(64, 32, 903);
+        orig.funds = 1_000_000;
+        orig.apply_command(Command::Build {
+            x: 0,
+            y: 4,
+            w: 12,
+            h: 12,
+            floors: 1,
+            kind: TileKind::PowerPlant,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 12,
+            y: 8,
+            w: 16,
+            h: 1,
+            floors: 1,
+            kind: TileKind::PowerLine,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 28,
+            y: 6,
+            w: 4,
+            h: 4,
+            floors: 1,
+            kind: TileKind::Substation,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 36,
+            y: 4,
+            w: 8,
+            h: 8,
+            floors: 2,
+            kind: TileKind::ZoneR,
+        })
+        .unwrap();
+
+        orig.step(5);
+        let saved = orig.to_json().unwrap();
+        assert!(saved.contains("\"version\":3"));
+        let mut reloaded = World::from_json(&saved).unwrap();
+
+        orig.step(30);
+        reloaded.step(30);
+
+        assert_eq!(orig.buildings, reloaded.buildings);
+        assert_eq!(orig.to_json().unwrap(), reloaded.to_json().unwrap());
+    }
 }

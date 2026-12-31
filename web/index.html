@@ -406,7 +406,7 @@
 const COLORS = {
   ZoneR: '#3fb950', ZoneC: '#58a6ff', ZoneI: '#d29922',
   Road: '#484f58', Avenue: '#6e7681', Highway: '#8b949e', Bridge: '#a5d6ff',
-  PowerPlant: '#f85149', PowerLine: '#f0883e', HydroDam: '#79c0ff',
+  PowerPlant: '#f85149', PowerLine: '#facc15', Substation: '#14b8a6', HydroDam: '#79c0ff',
   WaterPump: '#1f6feb', WaterTower: '#388bfd', FireHydrant: '#ff7b72',
   Park: '#238636', School: '#bc8cff', FireStation: '#ff4d4f',
   Hospital: '#ff6b9d', GarbageFacility: '#8b6f47'
@@ -422,7 +422,7 @@ const MAX_FLOORS = {
 
 const UNIT_COSTS = {
   Empty: 0, Water: 0, PowerLine: 1, Road: 2, Park: 2, Avenue: 4,
-  WaterTower: 5, ZoneR: 5, ZoneC: 5, ZoneI: 5, Highway: 6, GarbageFacility: 7,
+  WaterTower: 5, ZoneR: 5, ZoneC: 5, ZoneI: 5, Highway: 6, Substation: 6, GarbageFacility: 7,
   WaterPump: 8, School: 8, FireStation: 8, Bridge: 10, PowerPlant: 10,
   Hospital: 10, HydroDam: 12, FireHydrant: 15
 };
@@ -441,6 +441,7 @@ function getCoverageSpec(kind, w, h, floors) {
   if (kind === 'FireHydrant') return { radius: 8, color: '#ff7b72' };
   if (kind === 'Park') return { radius: (1 + Math.min(3, Math.floor((w * h) / 256))) * 8, color: '#3fb950' };
   if (kind === 'WaterTower') return { radius: 16, color: '#38bdf8' };
+  if (kind === 'Substation') return { radius: 10 + Math.max(w, h), color: '#14b8a6' };
   return null;
 }
 
@@ -466,6 +467,8 @@ const CATEGORIES = {
     mode: 'build',
     tools: [
       { kind: 'PowerPlant', hint: '12×12m' },
+      { kind: 'PowerLine', hint: '1×N' },
+      { kind: 'Substation', hint: '4–8m' },
       { kind: 'HydroDam', hint: '4–8×8–48m' },
       { kind: 'WaterPump', hint: '6×6m' },
       { kind: 'WaterTower', hint: '4×4m' }
@@ -838,6 +841,12 @@ function validateFootprint(kind, x, y, w, h, floors) {
   if (kind === 'GarbageFacility') {
     return (w >= 6 && w <= 16 && h >= 6 && h <= 16 && floors === 1) ? null : 'GarbageFacility must be 6–16m × 6–16m (1F)';
   }
+  if (kind === 'Substation') {
+    return (w >= 4 && w <= 8 && h >= 4 && h <= 8 && floors === 1) ? null : 'Substation must be 4–8m × 4–8m (1F)';
+  }
+  if (kind === 'PowerLine') {
+    return (mn === 1 && floors === 1) ? null : 'PowerLine must be 1×N or N×1 (1F)';
+  }
   if (kind === 'HydroDam') return (mn >= 4 && mn <= 8 && mx >= 8 && mx <= 48 && floors === 1) ? null : 'HydroDam must be 4–8m × 8–48m';
   return null;
 }
@@ -860,6 +869,28 @@ function computeGhost() {
       const err = validateFootprint(kind, hoverTile.tx, hoverTile.ty, fw, fh, 1);
       return { kind, x: hoverTile.tx, y: hoverTile.ty, w: fw, h: fh, floors: 1, err };
     }
+    if (kind === 'PowerLine') {
+      if (drawing && dragStartTile) {
+        const dx = hoverTile.tx - dragStartTile.tx;
+        const dy = hoverTile.ty - dragStartTile.ty;
+        let x, y, w, h;
+        if (Math.abs(dx) >= Math.abs(dy)) {
+          x = Math.min(dragStartTile.tx, hoverTile.tx);
+          y = dragStartTile.ty;
+          w = Math.abs(dx) + 1;
+          h = 1;
+        } else {
+          x = dragStartTile.tx;
+          y = Math.min(dragStartTile.ty, hoverTile.ty);
+          w = 1;
+          h = Math.abs(dy) + 1;
+        }
+        const err = validateFootprint(kind, x, y, w, h, 1);
+        return { kind, x, y, w, h, floors: 1, err };
+      }
+      const err = validateFootprint(kind, hoverTile.tx, hoverTile.ty, 1, 1, 1);
+      return { kind, x: hoverTile.tx, y: hoverTile.ty, w: 1, h: 1, floors: 1, err };
+    }
     if (drawing && dragStartTile) {
       const x = Math.min(dragStartTile.tx, hoverTile.tx);
       const y = Math.min(dragStartTile.ty, hoverTile.ty);
@@ -873,6 +904,28 @@ function computeGhost() {
   if (mode === 'road') {
     const kind = activeRoadKind;
     const rw = getRoadWidth(kind);
+    if (kind === 'PowerLine') {
+      if (drawing && dragStartTile) {
+        const dx = hoverTile.tx - dragStartTile.tx;
+        const dy = hoverTile.ty - dragStartTile.ty;
+        let x, y, w, h;
+        if (Math.abs(dx) >= Math.abs(dy)) {
+          x = Math.min(dragStartTile.tx, hoverTile.tx);
+          y = dragStartTile.ty;
+          w = Math.abs(dx) + 1;
+          h = 1;
+        } else {
+          x = dragStartTile.tx;
+          y = Math.min(dragStartTile.ty, hoverTile.ty);
+          w = 1;
+          h = Math.abs(dy) + 1;
+        }
+        const err = validateFootprint(kind, x, y, w, h, 1);
+        return { kind, x, y, w, h, floors: 1, err };
+      }
+      const err = validateFootprint(kind, hoverTile.tx, hoverTile.ty, 1, 1, 1);
+      return { kind, x: hoverTile.tx, y: hoverTile.ty, w: 1, h: 1, floors: 1, err };
+    }
     if (drawing && dragStartTile) {
       const dx = hoverTile.tx - dragStartTile.tx;
       const dy = hoverTile.ty - dragStartTile.ty;
@@ -1780,7 +1833,8 @@ function sampleElevation3D(wx, wy) {
 
 function buildingHeight3D(b) {
   if (['Road', 'Avenue', 'Highway', 'Bridge', 'Park'].includes(b.kind)) return 0.35;
-  if (b.kind === 'PowerLine') return 2.2;
+  if (b.kind === 'PowerLine') return 3.0;
+  if (b.kind === 'Substation') return 4.5;
   if (b.kind === 'FireHydrant') return 1.2;
   if (b.kind === 'WaterTower') return 10.0;
   if (b.kind === 'PowerPlant') return 9.0;

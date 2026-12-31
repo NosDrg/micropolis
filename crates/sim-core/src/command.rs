@@ -95,7 +95,7 @@ impl World {
                                     ));
                                 }
                             }
-                            TileKind::Water | TileKind::Empty => {}
+                            TileKind::Water | TileKind::Empty | TileKind::PowerLine => {}
                             _ => {
                                 if tile.kind == TileKind::Water {
                                     return Err(format!(
@@ -208,6 +208,8 @@ impl World {
                 if matches!(
                     kind,
                     TileKind::PowerPlant
+                        | TileKind::Substation
+                        | TileKind::PowerLine
                         | TileKind::HydroDam
                         | TileKind::WaterPump
                         | TileKind::WaterTower

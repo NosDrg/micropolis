@@ -436,7 +436,11 @@ pub fn update_fire(world: &mut World) {
             b.damage = b.damage.saturating_add(FIRE_BUILDING_DAMAGE_PER_TICK).min(100);
             if matches!(
                 b.kind,
-                TileKind::PowerPlant | TileKind::HydroDam | TileKind::WaterPump
+                TileKind::PowerPlant
+                    | TileKind::Substation
+                    | TileKind::PowerLine
+                    | TileKind::HydroDam
+                    | TileKind::WaterPump
             ) {
                 utility_damaged = true;
             }

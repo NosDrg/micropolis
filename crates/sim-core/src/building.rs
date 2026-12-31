@@ -79,7 +79,7 @@ pub fn unit_cost(kind: TileKind) -> i64 {
         TileKind::Road | TileKind::Park => 2,
         TileKind::Avenue => 4,
         TileKind::WaterTower | TileKind::ZoneR | TileKind::ZoneC | TileKind::ZoneI => 5,
-        TileKind::Highway => 6,
+        TileKind::Highway | TileKind::Substation => 6,
         TileKind::GarbageFacility => 7,
         TileKind::WaterPump | TileKind::School | TileKind::FireStation => 8,
         TileKind::Bridge | TileKind::PowerPlant | TileKind::Hospital => 10,
@@ -206,6 +206,20 @@ pub fn validate_footprint(kind: TileKind, w: u16, h: u16, floors: u8) -> Result<
                 ));
             }
         }
+        TileKind::Substation => {
+            if !(4..=8).contains(&w) || !(4..=8).contains(&h) || floors != 1 {
+                return Err(format!(
+                    "Substation must be 4..=8 x 4..=8 with 1 floor, got {w}x{h} f={floors}"
+                ));
+            }
+        }
+        TileKind::PowerLine => {
+            if min_dim != 1 || floors != 1 {
+                return Err(format!(
+                    "PowerLine must be 1xN or Nx1 with 1 floor, got {w}x{h} f={floors}"
+                ));
+            }
+        }
         TileKind::HydroDam => {
             if !(4..=8).contains(&min_dim) || !(8..=48).contains(&max_dim) || floors != 1 {
                 return Err(format!(
@@ -214,7 +228,7 @@ pub fn validate_footprint(kind: TileKind, w: u16, h: u16, floors: u8) -> Result<
             }
         }
         // Utility / terrain
-        TileKind::PowerLine | TileKind::Water | TileKind::Empty => {
+        TileKind::Water | TileKind::Empty => {
             if floors != 1 {
                 return Err(format!("{kind:?} must have 1 floor, got {floors}"));
             }

@@ -10,6 +10,7 @@ pub enum TileKind {
     Highway,
     Bridge,
     PowerLine,
+    Substation,
     PowerPlant,
     HydroDam,
     WaterPump,
