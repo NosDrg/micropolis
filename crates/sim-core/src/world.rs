@@ -171,6 +171,12 @@ pub struct World {
     pub health_coverage: u8,
     #[serde(default = "default_garbage_coverage")]
     pub garbage_coverage: u8,
+    #[serde(default)]
+    pub waste_backlog: u32,
+    #[serde(default)]
+    pub last_tax_income: i64,
+    #[serde(default)]
+    pub last_maintenance: i64,
     pub r_demand: i16,
     pub c_demand: i16,
     pub i_demand: i16,
@@ -217,6 +223,9 @@ impl World {
             housing_affordability: 76,
             health_coverage: 0,
             garbage_coverage: 100,
+            waste_backlog: 0,
+            last_tax_income: 0,
+            last_maintenance: 0,
             r_demand: 50,
             c_demand: 50,
             i_demand: 50,

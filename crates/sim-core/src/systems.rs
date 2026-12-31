@@ -20,6 +20,9 @@ pub const ZONE_GROWTH_INTERVAL: u64 = 5;
 pub const ECONOMY_INTERVAL: u64 = 10;
 pub const SCHOOL_RADIUS: usize = 24;
 pub const HOSPITAL_BASE_RADIUS: usize = 16;
+pub const BASE_HOUSING_COST: u32 = 50;
+pub const LAND_PREMIUM_SCALE: u32 = 120;
+pub const MAX_WASTE_BACKLOG: u32 = 100_000;
 
 #[inline]
 pub fn hospital_radius(b: &Building) -> usize {
@@ -664,30 +667,28 @@ pub fn update_environment(world: &mut World) {
     let (cw, ch) = (world.coarse.width, world.coarse.height);
     let cn = cw * ch;
 
-    world.coarse.pollution.fill(0);
-
     let mut coarse_emit = std::mem::take(&mut world.scratch.coarse_emit);
     coarse_emit.clear();
     coarse_emit.resize(cn, 0);
 
-    // 1. Building emissions (PowerPlant, ZoneI) + congested road buildings
+    // 1. Building emissions (PowerPlant, ZoneI, GarbageFacility) + congested road buildings
     for b in &world.buildings {
         match b.kind {
             TileKind::PowerPlant => {
                 let cx = (b.x + (b.w as usize) / 2) / crate::world::CHUNK_SIZE;
                 let cy = (b.y + (b.h as usize) / 2) / crate::world::CHUNK_SIZE;
-                coarse_emit[cy * cw + cx] = coarse_emit[cy * cw + cx].saturating_add(40);
+                coarse_emit[cy * cw + cx] = coarse_emit[cy * cw + cx].saturating_add(24);
             }
             TileKind::ZoneI => {
                 let cx = (b.x + (b.w as usize) / 2) / crate::world::CHUNK_SIZE;
                 let cy = (b.y + (b.h as usize) / 2) / crate::world::CHUNK_SIZE;
                 coarse_emit[cy * cw + cx] =
-                    coarse_emit[cy * cw + cx].saturating_add(24 + (b.floors as u32) * 2);
+                    coarse_emit[cy * cw + cx].saturating_add(16 + (b.floors as u32) * 2);
             }
             TileKind::GarbageFacility => {
                 let cx = (b.x + (b.w as usize) / 2) / crate::world::CHUNK_SIZE;
                 let cy = (b.y + (b.h as usize) / 2) / crate::world::CHUNK_SIZE;
-                coarse_emit[cy * cw + cx] = coarse_emit[cy * cw + cx].saturating_add(28);
+                coarse_emit[cy * cw + cx] = coarse_emit[cy * cw + cx].saturating_add(18);
             }
             TileKind::Road | TileKind::Avenue | TileKind::Highway | TileKind::Bridge => {
                 for dy in (0..(b.h as usize)).step_by(4) {
@@ -697,7 +698,7 @@ pub fn update_environment(world: &mut World) {
                         let t = world.tiles[ty * w + tx];
                         if t.traffic > 15 || t.congestion >= 80 {
                             let ci = world.coarse_idx(tx, ty);
-                            coarse_emit[ci] = coarse_emit[ci].saturating_add(8);
+                            coarse_emit[ci] = coarse_emit[ci].saturating_add(6);
                         }
                     }
                 }
@@ -720,7 +721,7 @@ pub fn update_environment(world: &mut World) {
             'fire_check: for y in y0..y1 {
                 for x in x0..x1 {
                     if world.tiles[y * w + x].fire_intensity > 0 {
-                        coarse_emit[ci] = coarse_emit[ci].saturating_add(30);
+                        coarse_emit[ci] = coarse_emit[ci].saturating_add(24);
                         break 'fire_check;
                     }
                 }
@@ -728,7 +729,8 @@ pub fn update_environment(world: &mut World) {
         }
     }
 
-    // 3. Wind-skewed integer diffusion on CoarseGrid
+    // 3. Wind-skewed emission dispersion + Park absorption + stateful accumulation on CoarseGrid
+    let mut diffused_emit = vec![0u32; cn];
     let (wx, wy) = (world.wind.0 as isize, world.wind.1 as isize);
     for sy in 0..ch {
         for sx in 0..cw {
@@ -751,16 +753,27 @@ pub fn update_environment(world: &mut World) {
                     let eff_dist_2x = (dist * 2 - dot) as u32;
                     if eff_dist_2x <= 4 {
                         let ci = ty as usize * cw + tx as usize;
-                        let add = (base_emit * (5 - eff_dist_2x) / 5).min(u8::MAX as u32) as u8;
-                        world.coarse.pollution[ci] =
-                            world.coarse.pollution[ci].saturating_add(add);
+                        let add = base_emit * (5 - eff_dist_2x) / 5;
+                        diffused_emit[ci] = diffused_emit[ci].saturating_add(add);
                     }
                 }
             }
         }
     }
 
-    // 4. Land value on CoarseGrid (Water, Park, School minus Pollution)
+    // Mild city-wide pollution pressure when waste_backlog > 0
+    if world.waste_backlog > 0 {
+        let extra_pol = ((world.waste_backlog / 40).max(1)).min(10);
+        for b in &world.buildings {
+            if matches!(b.kind, TileKind::ZoneR | TileKind::ZoneC) {
+                let ci = world.coarse_idx(b.x + (b.w as usize) / 2, b.y + (b.h as usize) / 2);
+                diffused_emit[ci] = diffused_emit[ci].saturating_add(extra_pol);
+            }
+        }
+    }
+
+    // Compute Park absorption + Land value bonuses on CoarseGrid
+    let mut coarse_absorb = vec![0u32; cn];
     let mut coarse_water_dist = std::mem::take(&mut world.scratch.coarse_water_dist);
     coarse_water_dist.clear();
     coarse_water_dist.resize(cn, u8::MAX);
@@ -827,8 +840,7 @@ pub fn update_environment(world: &mut World) {
                             let ci = ty as usize * cw + tx as usize;
                             if d <= 1 {
                                 let sub = if d == 0 { 12 } else { 6 };
-                                world.coarse.pollution[ci] =
-                                    world.coarse.pollution[ci].saturating_sub(sub);
+                                coarse_absorb[ci] = coarse_absorb[ci].saturating_add(sub);
                             }
                             coarse_park_bonus[ci] += match d {
                                 0 => 20,
@@ -887,16 +899,16 @@ pub fn update_environment(world: &mut World) {
         }
     }
 
-    // Mild pollution pressure on residential/commercial chunks when city garbage_coverage < 80
-    if world.residents > 0 && world.garbage_coverage < 80 {
-        let extra_pol = ((80 - world.garbage_coverage) / 10).max(1);
-        for b in &world.buildings {
-            if matches!(b.kind, TileKind::ZoneR | TileKind::ZoneC) {
-                let ci = world.coarse_idx(b.x + (b.w as usize) / 2, b.y + (b.h as usize) / 2);
-                world.coarse.pollution[ci] =
-                    world.coarse.pollution[ci].saturating_add(extra_pol);
-            }
-        }
+    // Cumulative pollution update: next = (current + emission).saturating_sub(dispersion + absorption).min(255)
+    for ci in 0..cn {
+        let cur = world.coarse.pollution[ci] as u32;
+        let emit = diffused_emit[ci];
+        let dispersion = if cur > 0 { (cur / 6).max(2) } else { 0 };
+        let absorption = coarse_absorb[ci];
+        let next_p = (cur.saturating_add(emit))
+            .saturating_sub(dispersion.saturating_add(absorption))
+            .min(255) as u8;
+        world.coarse.pollution[ci] = next_p;
     }
 
     for ci in 0..cn {
@@ -917,8 +929,31 @@ pub fn update_environment(world: &mut World) {
 }
 
 #[inline]
+pub fn city_income_index(workforce: u32, employed: u32, tax_rate: u8) -> u32 {
+    let emp_ratio = if workforce == 0 {
+        100
+    } else {
+        (employed.saturating_mul(100)) / workforce
+    };
+    let base_income = 40 + (emp_ratio * 60) / 100;
+    base_income.saturating_sub((tax_rate as u32) * 2)
+}
+
+#[inline]
+pub fn local_housing_cost(land_value: u8) -> u32 {
+    BASE_HOUSING_COST + ((land_value as u32) * LAND_PREMIUM_SCALE) / 255
+}
+
+#[inline]
+pub fn local_housing_affordability_with_income(income_index: u32, land_value: u8) -> u8 {
+    let cost = local_housing_cost(land_value).max(1);
+    ((income_index.saturating_mul(100)) / cost).min(100) as u8
+}
+
+#[inline]
 pub fn local_housing_affordability(land_value: u8, tax_rate: u8) -> u8 {
-    (100i32 - (land_value as i32 * 55 / 255) - (tax_rate as i32 * 2)).clamp(0, 100) as u8
+    let income = city_income_index(0, 0, tax_rate);
+    local_housing_affordability_with_income(income, land_value)
 }
 
 fn recompute_population_and_demand(world: &mut World) {
@@ -927,11 +962,9 @@ fn recompute_population_and_demand(world: &mut World) {
     let mut i_jobs: u32 = 0;
     let mut active_c_jobs: u32 = 0;
     let mut active_i_jobs: u32 = 0;
-    let mut aff_sum: u32 = 0;
-    let mut zone_r_count: u32 = 0;
     let mut has_active_power = false;
     let mut has_active_water = false;
-    let mut total_garbage_cap: u32 = 0;
+    let mut collection_capacity: u32 = 0;
     let mut health_covered_res: u32 = 0;
 
     for b in &world.buildings {
@@ -943,11 +976,6 @@ fn recompute_population_and_demand(world: &mut World) {
                 if res > 0 && is_zone_r_covered_by_hospital(world, b) {
                     health_covered_res = health_covered_res.saturating_add(res);
                 }
-                let cx = b.x + (b.w as usize) / 2;
-                let cy = b.y + (b.h as usize) / 2;
-                let lv = world.land_value_at(cx, cy);
-                aff_sum += local_housing_affordability(lv, world.tax_rate) as u32;
-                zone_r_count += 1;
             }
             TileKind::ZoneC => {
                 let cap = b.scale_by_health(floor_area / 3);
@@ -964,8 +992,8 @@ fn recompute_population_and_demand(world: &mut World) {
                 }
             }
             TileKind::GarbageFacility if b.powered => {
-                total_garbage_cap =
-                    total_garbage_cap.saturating_add(b.scale_by_health(b.area() * 8));
+                collection_capacity =
+                    collection_capacity.saturating_add(b.scale_by_health(b.area()));
             }
             TileKind::PowerPlant | TileKind::HydroDam if b.powered => {
                 has_active_power = true;
@@ -977,17 +1005,6 @@ fn recompute_population_and_demand(world: &mut World) {
         }
     }
 
-    let health_coverage = if residents == 0 {
-        0
-    } else {
-        ((health_covered_res as u64 * 100) / residents as u64).min(100) as u8
-    };
-    let garbage_coverage = if residents == 0 {
-        100
-    } else {
-        ((total_garbage_cap as u64 * 100) / residents as u64).min(100) as u8
-    };
-
     let jobs = c_jobs.saturating_add(i_jobs);
     let jobs_available = active_c_jobs.saturating_add(active_i_jobs);
     let workforce = (residents * 60) / 100;
@@ -998,10 +1015,35 @@ fn recompute_population_and_demand(world: &mut World) {
     } else {
         ((unemployed * 100) / workforce) as u8
     };
+
+    let income_idx = city_income_index(workforce, employed, world.tax_rate);
+    let mut aff_sum: u32 = 0;
+    let mut zone_r_count: u32 = 0;
+    for b in &world.buildings {
+        if b.kind == TileKind::ZoneR {
+            let cx = b.x + (b.w as usize) / 2;
+            let cy = b.y + (b.h as usize) / 2;
+            let lv = world.land_value_at(cx, cy);
+            aff_sum += local_housing_affordability_with_income(income_idx, lv) as u32;
+            zone_r_count += 1;
+        }
+    }
     let housing_affordability = if zone_r_count == 0 {
-        local_housing_affordability(BASE_LAND_VALUE, world.tax_rate)
+        local_housing_affordability_with_income(income_idx, BASE_LAND_VALUE)
     } else {
         (aff_sum / zone_r_count).min(100) as u8
+    };
+
+    let health_coverage = if residents == 0 {
+        0
+    } else {
+        ((health_covered_res as u64 * 100) / residents as u64).min(100) as u8
+    };
+    let waste_generated = if residents == 0 { 0 } else { (residents + 9) / 10 };
+    let garbage_coverage = if waste_generated == 0 {
+        100
+    } else {
+        ((collection_capacity as u64 * 100) / waste_generated as u64).min(100) as u8
     };
 
     let tax_mod = (7 - world.tax_rate as i32) * 6;
@@ -1049,15 +1091,89 @@ fn recompute_population_and_demand(world: &mut World) {
     world.i_demand = i_demand;
 }
 
+fn compute_per_tick_budget(world: &World) -> (i64, i64) {
+    let mut tax_r: i64 = 0;
+    let mut tax_c: i64 = 0;
+    let mut tax_i: i64 = 0;
+    let mut upkeep: i64 = 0;
+    let rate = world.tax_rate as i64;
+
+    for b in &world.buildings {
+        let floor_area = b.area() * (b.floors as u32);
+        match b.kind {
+            TileKind::ZoneR => {
+                let res = b.scale_by_health(floor_area / 2) as i64;
+                if res > 0 {
+                    let cx = b.x + (b.w as usize) / 2;
+                    let cy = b.y + (b.h as usize) / 2;
+                    let lv = world.land_value_at(cx, cy) as i64;
+                    tax_r += (res * rate * (100 + lv / 5)) / 700;
+                }
+            }
+            TileKind::ZoneC => {
+                if b.powered && b.watered {
+                    let jobs = b.scale_by_health(floor_area / 3) as i64;
+                    tax_c += (jobs * rate * 15) / 70;
+                }
+            }
+            TileKind::ZoneI => {
+                if b.powered && b.watered {
+                    let jobs = b.scale_by_health(floor_area / 2) as i64;
+                    tax_i += (jobs * rate * 12) / 70;
+                }
+            }
+            TileKind::Road | TileKind::Park => upkeep += 1,
+            TileKind::Avenue => upkeep += 2,
+            TileKind::Highway => upkeep += 3,
+            TileKind::Bridge => upkeep += 2,
+            TileKind::FireHydrant => upkeep += 1,
+            TileKind::WaterTower => upkeep += 2,
+            TileKind::HydroDam => upkeep += 3,
+            TileKind::School => upkeep += 4,
+            TileKind::FireStation => upkeep += 5,
+            TileKind::Hospital => upkeep += 6,
+            TileKind::GarbageFacility => upkeep += 3,
+            TileKind::WaterPump => upkeep += 6,
+            TileKind::PowerPlant => upkeep += 10,
+            _ => {}
+        }
+    }
+
+    (tax_r + tax_c + tax_i, upkeep)
+}
+
 pub fn update_zones_and_economy(world: &mut World) {
     recompute_population_and_demand(world);
+
+    // Cumulative waste backlog updated each tick
+    let waste_generated = if world.residents == 0 {
+        0
+    } else {
+        (world.residents + 9) / 10
+    };
+    let mut collection_capacity: u32 = 0;
+    for b in &world.buildings {
+        if b.kind == TileKind::GarbageFacility && b.powered {
+            collection_capacity = collection_capacity.saturating_add(b.scale_by_health(b.area()));
+        }
+    }
+    world.waste_backlog = world
+        .waste_backlog
+        .saturating_add(waste_generated)
+        .saturating_sub(collection_capacity)
+        .min(MAX_WASTE_BACKLOG);
+
+    // Refresh per-tick activity-based tax & maintenance for live 10-tick forecast
+    let (tax_per_tick, maint_per_tick) = compute_per_tick_budget(world);
+    world.last_tax_income = tax_per_tick;
+    world.last_maintenance = maint_per_tick;
 
     if world.tick > 0 && world.tick % ZONE_GROWTH_INTERVAL == 0 {
         let r_demand = world.r_demand;
         let c_demand = world.c_demand;
         let i_demand = world.i_demand;
         let happiness = world.happiness;
-        let tax_rate = world.tax_rate;
+        let income_idx = city_income_index(world.workforce, world.employed, world.tax_rate);
         let mut grew_any = false;
 
         for idx in 0..world.buildings.len() {
@@ -1077,12 +1193,14 @@ pub fn update_zones_and_economy(world: &mut World) {
                     let cx = b.x + (b.w as usize) / 2;
                     let cy = b.y + (b.h as usize) / 2;
                     let lv = world.land_value_at(cx, cy);
-                    let local_aff = local_housing_affordability(lv, tax_rate);
+                    let local_aff = local_housing_affordability_with_income(income_idx, lv);
                     let health_boost = (world.health_coverage as i32) / 10;
                     let mut c =
                         (20 + (r_demand as i32 / 2) + (lv as i32 / 6) + health_boost).clamp(5, 90);
                     if local_aff < 40 {
                         c = (c * (local_aff as i32 + 5) / 55).clamp(2, 25);
+                    } else if local_aff < 60 {
+                        c = (c * 3) / 4;
                     }
                     c
                 }
@@ -1110,46 +1228,19 @@ pub fn update_zones_and_economy(world: &mut World) {
         if grew_any {
             world.water_version = world.water_version.wrapping_add(1);
             recompute_population_and_demand(world);
+            let (t, m) = compute_per_tick_budget(world);
+            world.last_tax_income = t;
+            world.last_maintenance = m;
         }
     }
 
     if world.tick > 0 && world.tick % ECONOMY_INTERVAL == 0 {
-        let mut base_tax: i64 = 0;
-        let mut upkeep: i64 = 0;
-
-        for b in &world.buildings {
-            let floor_area = (b.area() as i64) * (b.floors as i64);
-            match b.kind {
-                TileKind::ZoneR | TileKind::ZoneC | TileKind::ZoneI => {
-                    let cx = b.x + (b.w as usize) / 2;
-                    let cy = b.y + (b.h as usize) / 2;
-                    let lv = world.land_value_at(cx, cy) as i64;
-                    base_tax += ((floor_area / 2).max(1) * (100 + lv)) / 150;
-                }
-                TileKind::Road | TileKind::Park => upkeep += 2,
-                TileKind::Avenue => upkeep += 4,
-                TileKind::Highway => upkeep += 6,
-                TileKind::Bridge => upkeep += 5,
-                TileKind::FireHydrant => upkeep += 1,
-                TileKind::WaterTower => upkeep += 3,
-                TileKind::HydroDam => upkeep += 5,
-                TileKind::School => upkeep += 8,
-                TileKind::FireStation => upkeep += 10,
-                TileKind::Hospital => upkeep += 12,
-                TileKind::GarbageFacility => upkeep += 6,
-                TileKind::WaterPump => upkeep += 12,
-                TileKind::PowerPlant => upkeep += 20,
-                _ => {}
-            }
-        }
-
-        let tax_income = (base_tax * world.tax_rate as i64) / 7;
         let interest = if world.debt > 0 {
             (world.debt / 100).max(1)
         } else {
             0
         };
-        world.funds += tax_income - upkeep - interest;
+        world.funds += world.last_tax_income * 10 - world.last_maintenance * 10 - interest;
 
         if world.residents == 0 {
             world.happiness = (70 + (7 - world.tax_rate as i32) * 3).clamp(0, 100) as u8;
@@ -1237,7 +1328,9 @@ pub fn update_zones_and_economy(world: &mut World) {
                     let cx = b.x + (b.w as usize) / 2;
                     let cy = b.y + (b.h as usize) / 2;
                     let lv = world.land_value_at(cx, cy);
-                    if local_housing_affordability(lv, world.tax_rate) < 40 {
+                    let income_idx =
+                        city_income_index(world.workforce, world.employed, world.tax_rate);
+                    if local_housing_affordability_with_income(income_idx, lv) < 40 {
                         unaffordable_res += res;
                     }
                     lv_weighted += (lv as u64) * (res as u64);
@@ -1264,7 +1357,7 @@ pub fn update_zones_and_economy(world: &mut World) {
                 ((80 - world.garbage_coverage as i32) / 5).min(16)
             } else {
                 0
-            };
+            } + ((world.waste_backlog as i32) / 20).min(12);
             let congestion_penalty = if world.avg_congestion > 60 {
                 ((world.avg_congestion as i32 - 60) / 10).min(10)
             } else {

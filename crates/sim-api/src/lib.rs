@@ -108,6 +108,10 @@ pub struct CitySummary {
     pub housing_affordability: u8,
     pub health_coverage: u8,
     pub garbage_coverage: u8,
+    pub waste_backlog: u32,
+    pub forecast_tax_10t: i64,
+    pub forecast_maint_10t: i64,
+    pub forecast_net_10t: i64,
     pub r_demand: i16,
     pub c_demand: i16,
     pub i_demand: i16,
@@ -187,6 +191,10 @@ pub struct WorldSnapshot {
     pub housing_affordability: u8,
     pub health_coverage: u8,
     pub garbage_coverage: u8,
+    pub waste_backlog: u32,
+    pub forecast_tax_10t: i64,
+    pub forecast_maint_10t: i64,
+    pub forecast_net_10t: i64,
     pub r_demand: i16,
     pub c_demand: i16,
     pub i_demand: i16,
@@ -375,6 +383,10 @@ impl Session {
             housing_affordability: self.world.housing_affordability,
             health_coverage: self.world.health_coverage,
             garbage_coverage: self.world.garbage_coverage,
+            waste_backlog: self.world.waste_backlog,
+            forecast_tax_10t: self.world.last_tax_income * 10,
+            forecast_maint_10t: self.world.last_maintenance * 10,
+            forecast_net_10t: (self.world.last_tax_income - self.world.last_maintenance) * 10,
             r_demand: self.world.r_demand,
             c_demand: self.world.c_demand,
             i_demand: self.world.i_demand,
@@ -458,6 +470,10 @@ impl Session {
             housing_affordability: self.world.housing_affordability,
             health_coverage: self.world.health_coverage,
             garbage_coverage: self.world.garbage_coverage,
+            waste_backlog: self.world.waste_backlog,
+            forecast_tax_10t: self.world.last_tax_income * 10,
+            forecast_maint_10t: self.world.last_maintenance * 10,
+            forecast_net_10t: (self.world.last_tax_income - self.world.last_maintenance) * 10,
             r_demand: self.world.r_demand,
             c_demand: self.world.c_demand,
             i_demand: self.world.i_demand,
@@ -481,9 +497,14 @@ impl Session {
         let local_pollution = self.world.pollution_at(cx, cy);
         let local_land_value = self.world.land_value_at(cx, cy);
         let local_affordability = if b.kind == TileKind::ZoneR {
-            Some(sim_core::systems::local_housing_affordability(
-                local_land_value,
+            let income_idx = sim_core::systems::city_income_index(
+                self.world.workforce,
+                self.world.employed,
                 self.world.tax_rate,
+            );
+            Some(sim_core::systems::local_housing_affordability_with_income(
+                income_idx,
+                local_land_value,
             ))
         } else {
             None

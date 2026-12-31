@@ -1953,4 +1953,276 @@ mod tests {
         assert_eq!(orig.buildings, reloaded.buildings);
         assert_eq!(orig.to_json().unwrap(), reloaded.to_json().unwrap());
     }
+
+    #[test]
+    fn activity_based_tax_empty_vs_populated_and_forecast() {
+        // 1) Empty ZoneR (100% damaged => 0 residents) with high land_value produces 0 residential tax
+        let mut w_empty = World::new(32, 32, 601);
+        w_empty.funds = 100_000;
+        w_empty
+            .apply_command(Command::Build {
+                x: 4,
+                y: 4,
+                w: 8,
+                h: 8,
+                floors: 2,
+                kind: TileKind::ZoneR,
+            })
+            .unwrap();
+        w_empty.buildings[0].damage = 100;
+        for lv in &mut w_empty.coarse.land_value {
+            *lv = 250;
+        }
+        w_empty.step(1);
+        assert_eq!(w_empty.residents, 0);
+        assert_eq!(w_empty.last_tax_income, 0);
+
+        // 2) Populated ZoneR + active ZoneC/ZoneI generate positive tax and accurate 10t forecast
+        let mut w = World::new(48, 24, 602);
+        w.funds = 1_000_000;
+        w.apply_command(Command::Build {
+            x: 0,
+            y: 0,
+            w: 12,
+            h: 12,
+            floors: 1,
+            kind: TileKind::PowerPlant,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 12,
+            y: 0,
+            w: 6,
+            h: 6,
+            floors: 1,
+            kind: TileKind::WaterPump,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 12,
+            y: 6,
+            w: 6,
+            h: 2,
+            floors: 1,
+            kind: TileKind::Water,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 18,
+            y: 0,
+            w: 8,
+            h: 8,
+            floors: 3,
+            kind: TileKind::ZoneR,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 26,
+            y: 0,
+            w: 6,
+            h: 6,
+            floors: 2,
+            kind: TileKind::ZoneC,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 32,
+            y: 0,
+            w: 6,
+            h: 6,
+            floors: 2,
+            kind: TileKind::ZoneI,
+        })
+        .unwrap();
+
+        w.step(1);
+        assert!(w.last_tax_income > 0);
+        assert!(w.last_maintenance > 0);
+        let forecast_net_10t = (w.last_tax_income - w.last_maintenance) * 10;
+        assert!(forecast_net_10t > 0);
+    }
+
+    #[test]
+    fn waste_backlog_accumulates_and_drains_with_garbage_facility() {
+        let mut w = World::new(48, 24, 603);
+        w.funds = 1_000_000;
+        w.apply_command(Command::Build {
+            x: 0,
+            y: 0,
+            w: 12,
+            h: 12,
+            floors: 1,
+            kind: TileKind::PowerPlant,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 12,
+            y: 0,
+            w: 8,
+            h: 8,
+            floors: 2,
+            kind: TileKind::ZoneR,
+        })
+        .unwrap();
+
+        w.step(10);
+        let peak_backlog = w.waste_backlog;
+        assert!(
+            peak_backlog > 0,
+            "waste_backlog should accumulate with residents and no GarbageFacility"
+        );
+
+        // Build powered GarbageFacility adjacent to PowerPlant => drains backlog
+        w.apply_command(Command::Build {
+            x: 0,
+            y: 12,
+            w: 8,
+            h: 8,
+            floors: 1,
+            kind: TileKind::GarbageFacility,
+        })
+        .unwrap();
+        w.step(10);
+        assert!(
+            w.waste_backlog < peak_backlog,
+            "expected waste_backlog ({}) < peak ({peak_backlog})",
+            w.waste_backlog
+        );
+    }
+
+    #[test]
+    fn cumulative_pollution_accumulates_decays_and_park_absorbs() {
+        let mut w = World::new(48, 48, 604);
+        w.apply_command(Command::Build {
+            x: 16,
+            y: 16,
+            w: 8,
+            h: 8,
+            floors: 2,
+            kind: TileKind::ZoneI,
+        })
+        .unwrap();
+
+        systems::update_environment(&mut w);
+        let p1 = w.pollution_at(20, 20);
+        systems::update_environment(&mut w);
+        let p2 = w.pollution_at(20, 20);
+        systems::update_environment(&mut w);
+        let p3 = w.pollution_at(20, 20);
+        assert!(
+            p1 > 0 && p2 > p1 && p3 > p2,
+            "expected cumulative pollution growth: p1={p1}, p2={p2}, p3={p3}"
+        );
+
+        // Bulldoze ZoneI and compare natural decay vs Park absorption
+        w.apply_command(Command::Bulldoze { x: 16, y: 16 }).unwrap();
+        let mut w_park = World::from_json(&w.to_json().unwrap()).unwrap();
+        w_park
+            .apply_command(Command::Build {
+                x: 16,
+                y: 16,
+                w: 8,
+                h: 8,
+                floors: 1,
+                kind: TileKind::Park,
+            })
+            .unwrap();
+
+        systems::update_environment(&mut w);
+        systems::update_environment(&mut w_park);
+        let p_decay = w.pollution_at(20, 20);
+        let p_park = w_park.pollution_at(20, 20);
+        assert!(p_decay < p3, "pollution should decay after removing ZoneI");
+        assert!(
+            p_park < p_decay,
+            "Park should absorb pollution faster ({p_park} < {p_decay})"
+        );
+    }
+
+    #[test]
+    fn income_housing_cost_affordability_mechanics() {
+        // Higher employment improves affordability at same land_value
+        let inc_low_emp = systems::city_income_index(100, 20, 7);
+        let inc_full_emp = systems::city_income_index(100, 100, 7);
+        let aff_low_emp = systems::local_housing_affordability_with_income(inc_low_emp, 120);
+        let aff_full_emp = systems::local_housing_affordability_with_income(inc_full_emp, 120);
+        assert!(
+            aff_full_emp > aff_low_emp,
+            "higher employment should raise affordability ({aff_full_emp} > {aff_low_emp})"
+        );
+
+        // Higher land_value increases housing_cost and lowers affordability
+        let cost_low_lv = systems::local_housing_cost(40);
+        let cost_high_lv = systems::local_housing_cost(220);
+        assert!(cost_high_lv > cost_low_lv);
+        let aff_low_lv = systems::local_housing_affordability_with_income(inc_full_emp, 40);
+        let aff_high_lv = systems::local_housing_affordability_with_income(inc_full_emp, 220);
+        assert!(aff_high_lv < aff_low_lv);
+    }
+
+    #[test]
+    fn save_load_v3_determinism_budget_waste_pollution_affordability() {
+        let mut orig = World::new(48, 24, 605);
+        orig.funds = 1_000_000;
+        orig.apply_command(Command::Build {
+            x: 0,
+            y: 0,
+            w: 12,
+            h: 12,
+            floors: 1,
+            kind: TileKind::PowerPlant,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 12,
+            y: 0,
+            w: 6,
+            h: 6,
+            floors: 1,
+            kind: TileKind::WaterPump,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 12,
+            y: 6,
+            w: 6,
+            h: 2,
+            floors: 1,
+            kind: TileKind::Water,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 18,
+            y: 0,
+            w: 8,
+            h: 8,
+            floors: 2,
+            kind: TileKind::ZoneR,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 26,
+            y: 0,
+            w: 6,
+            h: 6,
+            floors: 2,
+            kind: TileKind::ZoneI,
+        })
+        .unwrap();
+
+        orig.step(10);
+        let saved = orig.to_json().unwrap();
+        assert!(saved.contains("\"version\":3"));
+        let mut reloaded = World::from_json(&saved).unwrap();
+
+        orig.step(30);
+        reloaded.step(30);
+
+        assert_eq!(orig.waste_backlog, reloaded.waste_backlog);
+        assert_eq!(orig.last_tax_income, reloaded.last_tax_income);
+        assert_eq!(orig.last_maintenance, reloaded.last_maintenance);
+        assert_eq!(orig.housing_affordability, reloaded.housing_affordability);
+        assert_eq!(orig.coarse.pollution, reloaded.coarse.pollution);
+        assert_eq!(orig.to_json().unwrap(), reloaded.to_json().unwrap());
+    }
 }

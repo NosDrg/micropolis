@@ -252,6 +252,10 @@
         <span class="m-lbl">Funds</span>
         <span class="m-val" id="m-funds">$0</span>
       </div>
+      <div class="metric" id="m-forecast-wrap" title="10-tick Budget Forecast">
+        <span class="m-lbl">10t Net</span>
+        <span class="m-val" id="m-forecast">$0</span>
+      </div>
       <div class="metric">
         <span class="m-lbl">Residents</span>
         <span class="m-val" id="m-res">0</span>
@@ -1237,6 +1241,17 @@ function updateHUD() {
     ? `<span class="delta-badge ${lastFundsDelta > 0 ? 'delta-pos' : 'delta-neg'}">${lastFundsDelta > 0 ? '+' : ''}${lastFundsDelta.toLocaleString()}</span>`
     : '';
   document.getElementById('m-funds').innerHTML = '$' + summary.funds.toLocaleString() + dHtml;
+  const net10 = summary.forecast_net_10t || 0;
+  const fEl = document.getElementById('m-forecast');
+  if (fEl) {
+    const sign = net10 > 0 ? '+' : (net10 < 0 ? '-' : '');
+    fEl.textContent = `${sign}$${Math.abs(net10).toLocaleString()}`;
+    fEl.className = 'm-val ' + (net10 >= 0 ? 'ok-txt' : 'warn');
+  }
+  const fWrap = document.getElementById('m-forecast-wrap');
+  if (fWrap) {
+    fWrap.title = `Tax (10t): $${(summary.forecast_tax_10t || 0).toLocaleString()}\nMaint (10t): $${(summary.forecast_maint_10t || 0).toLocaleString()}\nNet (10t): ${net10 >= 0 ? '+' : '-'}$${Math.abs(net10).toLocaleString()}\nWaste Backlog: ${(summary.waste_backlog || 0).toLocaleString()}`;
+  }
   document.getElementById('m-res').textContent = summary.residents.toLocaleString();
   document.getElementById('m-emp').textContent = `${summary.employed.toLocaleString()} / ${summary.workforce.toLocaleString()}`;
   document.getElementById('m-hap').textContent = summary.happiness + '/100';
