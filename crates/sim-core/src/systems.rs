@@ -21,6 +21,8 @@ pub const BASE_LAND_VALUE: u8 = 50;
 pub const MAX_DENSITY: u8 = 5;
 pub const ZONE_GROWTH_INTERVAL: u64 = 5;
 pub const ECONOMY_INTERVAL: u64 = 10;
+pub const SCHOOL_CAPACITY: u32 = 80;
+pub const SCHOOL_RADIUS: usize = 5;
 
 fn neighbors(w: usize, h: usize, x: usize, y: usize) -> impl Iterator<Item = (usize, usize)> {
     [
@@ -58,6 +60,15 @@ fn is_water_conductive(kind: TileKind) -> bool {
             | TileKind::FireStation
             | TileKind::School
     )
+}
+
+fn consumer_tier(kind: TileKind) -> u8 {
+    match kind {
+        TileKind::WaterPump | TileKind::FireStation | TileKind::School => 1,
+        TileKind::ZoneR => 2,
+        TileKind::ZoneC | TileKind::ZoneI => 3,
+        _ => 0,
+    }
 }
 
 fn tile_power_demand(tile: &Tile, temperature: i8) -> u32 {
@@ -212,33 +223,54 @@ pub fn update_power(world: &mut World) {
                 }
             }
 
+            let mut resolved_max_tier: Option<u8> = None;
             let mut assigned_load = vec![0u32; plants.len()];
-            for &idx in &comp_tiles {
-                let v = best_voltage[idx];
-                if v >= MIN_VOLTAGE {
-                    if let Some(slot) = source_plant[idx] {
-                        let demand = tile_power_demand(&world.tiles[idx], world.temperature);
-                        if demand > 0 {
-                            assigned_load[slot] += demand * 100 / (v as u32);
+            for shed_stage in 0u8..=2 {
+                let max_tier = 3 - shed_stage;
+                assigned_load.fill(0);
+                for &idx in &comp_tiles {
+                    let v = best_voltage[idx];
+                    if v >= MIN_VOLTAGE && consumer_tier(world.tiles[idx].kind) <= max_tier {
+                        if let Some(slot) = source_plant[idx] {
+                            let demand = tile_power_demand(&world.tiles[idx], world.temperature);
+                            if demand > 0 {
+                                assigned_load[slot] += demand * 100 / (v as u32);
+                            }
                         }
                     }
                 }
+                let overloaded = assigned_load
+                    .iter()
+                    .enumerate()
+                    .any(|(slot, &load)| !tripped[slot] && load > PLANT_CAPACITY);
+                if !overloaded {
+                    resolved_max_tier = Some(max_tier);
+                    break;
+                }
             }
 
-            let mut any_overloaded = false;
+            if let Some(max_tier) = resolved_max_tier {
+                for &idx in &comp_tiles {
+                    if consumer_tier(world.tiles[idx].kind) > max_tier {
+                        world.tiles[idx].voltage = 0;
+                        world.tiles[idx].powered = false;
+                    } else {
+                        let v = best_voltage[idx];
+                        world.tiles[idx].voltage = v;
+                        world.tiles[idx].powered = v >= MIN_VOLTAGE;
+                    }
+                }
+                break;
+            }
+
+            let mut any_tripped = false;
             for (slot, &load) in assigned_load.iter().enumerate() {
                 if !tripped[slot] && load > PLANT_CAPACITY {
                     tripped[slot] = true;
-                    any_overloaded = true;
+                    any_tripped = true;
                 }
             }
-
-            if !any_overloaded {
-                for &idx in &comp_tiles {
-                    let v = best_voltage[idx];
-                    world.tiles[idx].voltage = v;
-                    world.tiles[idx].powered = v >= MIN_VOLTAGE;
-                }
+            if !any_tripped {
                 break;
             }
         }
@@ -468,18 +500,18 @@ pub fn update_environment(world: &mut World) {
                                 let idx = ty as usize * w + tx as usize;
                                 if d <= 2 {
                                     let sub = match d {
-                                        0 => 25,
-                                        1 => 15,
-                                        _ => 8,
+                                        0 => 12,
+                                        1 => 6,
+                                        _ => 2,
                                     };
                                     world.tiles[idx].pollution =
                                         world.tiles[idx].pollution.saturating_sub(sub);
                                 }
                                 if d >= 1 {
                                     park_bonus[idx] += match d {
-                                        1 => 20,
-                                        2 => 12,
-                                        _ => 6,
+                                        1 => 15,
+                                        2 => 8,
+                                        _ => 4,
                                     };
                                 }
                             }
@@ -523,8 +555,60 @@ pub fn update_environment(world: &mut World) {
     world.scratch.school_bonus = school_bonus;
 }
 
+fn recompute_population_and_demand(world: &mut World) {
+    let mut residents: u32 = 0;
+    let mut c_jobs: u32 = 0;
+    let mut i_jobs: u32 = 0;
+
+    for t in &world.tiles {
+        match t.kind {
+            TileKind::ZoneR => residents += (t.density as u32) * 10,
+            TileKind::ZoneC => c_jobs += (t.density as u32) * 8,
+            TileKind::ZoneI => i_jobs += (t.density as u32) * 12,
+            _ => {}
+        }
+    }
+
+    let jobs = c_jobs + i_jobs;
+    let workforce = (residents * 60) / 100;
+    let employed = workforce.min(jobs);
+    let unemployment_rate = if workforce == 0 {
+        0
+    } else {
+        (((workforce - employed) * 100) / workforce) as u8
+    };
+
+    let tax_mod = (7 - world.tax_rate as i16) * 8;
+    let r_demand = (40
+        + tax_mod
+        + (world.happiness as i16 - 50)
+        + if jobs >= workforce {
+            25
+        } else {
+            -(unemployment_rate as i16)
+        })
+    .clamp(-100, 100);
+    let c_demand = (20 + tax_mod + ((residents / 10).min(50) as i16) - ((c_jobs / 8).min(50) as i16))
+        .clamp(-100, 100);
+    let i_demand = (30
+        + tax_mod
+        + if workforce > jobs { 30 } else { 0 }
+        - ((i_jobs / 12).min(40) as i16))
+    .clamp(-100, 100);
+
+    world.residents = residents;
+    world.jobs = jobs;
+    world.employed = employed;
+    world.unemployment_rate = unemployment_rate;
+    world.r_demand = r_demand;
+    world.c_demand = c_demand;
+    world.i_demand = i_demand;
+}
+
 pub fn update_zones_and_economy(world: &mut World) {
     let (w, h) = (world.width, world.height);
+
+    recompute_population_and_demand(world);
 
     if world.tick > 0 && world.tick % ZONE_GROWTH_INTERVAL == 0 {
         let (mut r_tot, mut c_tot, mut i_tot) = (0i32, 0i32, 0i32);
@@ -568,11 +652,13 @@ pub fn update_zones_and_economy(world: &mut World) {
                 tile.density = tile.density.saturating_sub(1);
                 continue;
             }
-            if world.happiness >= 35
-                && tile.density < MAX_DENSITY
-                && has_road
-                && tile.fire_intensity == 0
-            {
+            let demand_ok = match kind {
+                TileKind::ZoneR => world.r_demand > 0 && world.happiness >= 35,
+                TileKind::ZoneC => world.c_demand > 0,
+                TileKind::ZoneI => world.i_demand > 0,
+                _ => false,
+            };
+            if demand_ok && tile.density < MAX_DENSITY && has_road && tile.fire_intensity == 0 {
                 let rci_bonus: u32 = match kind {
                     TileKind::ZoneR if r_tot <= (c_tot + i_tot).max(1) * 2 => 30,
                     TileKind::ZoneC if c_tot <= r_tot.max(1) => 30,
@@ -592,44 +678,24 @@ pub fn update_zones_and_economy(world: &mut World) {
                 }
             }
         }
+
+        recompute_population_and_demand(world);
     }
 
     if world.tick > 0 && world.tick % ECONOMY_INTERVAL == 0 {
         let mut base_tax: i64 = 0;
         let mut upkeep: i64 = 0;
-        let mut zone_count: i64 = 0;
-        let mut unserviced: i32 = 0;
-        let mut hazards: i32 = 0;
-        let mut lv_sum: i64 = 0;
-        let mut poll_sum: i64 = 0;
-
-        let mut active_schools: i32 = 0;
 
         for t in &world.tiles {
             match t.kind {
                 TileKind::ZoneR | TileKind::ZoneC | TileKind::ZoneI => {
                     base_tax += (t.density as i64 + 1) * 5;
-                    zone_count += 1;
-                    if !t.powered || !t.watered {
-                        unserviced += 1;
-                    }
-                    if t.fire_intensity > 0 || t.water_depth >= crate::hydrology::ZONE_FLOOD_THRESHOLD
-                    {
-                        hazards += 1;
-                    }
-                    lv_sum += t.land_value as i64;
-                    poll_sum += t.pollution as i64;
                 }
                 TileKind::Road | TileKind::Park => upkeep += 1,
                 TileKind::PowerPlant => upkeep += 15,
                 TileKind::WaterPump => upkeep += 10,
                 TileKind::FireStation => upkeep += 5,
-                TileKind::School => {
-                    upkeep += 4;
-                    if is_service_active(t) {
-                        active_schools += 1;
-                    }
-                }
+                TileKind::School => upkeep += 4,
                 _ => {}
             }
         }
@@ -642,16 +708,95 @@ pub fn update_zones_and_economy(world: &mut World) {
         };
         world.funds += tax_income - upkeep - interest;
 
-        let mut score: i32 = 70 + (7 - world.tax_rate as i32) * 3;
-        score += (active_schools * 3).min(15);
-        score -= (unserviced * 2).min(30);
-        score -= (hazards * 5).min(30);
-        let (avg_lv, avg_poll) = if zone_count > 0 {
-            ((lv_sum / zone_count) as i32, (poll_sum / zone_count) as i32)
+        if world.residents == 0 {
+            world.happiness = (70 + (7 - world.tax_rate as i32) * 3).clamp(0, 100) as u8;
         } else {
-            (50, 0)
-        };
-        score += (avg_lv - 50) / 5 - avg_poll / 5;
-        world.happiness = score.clamp(0, 100) as u8;
+            let mut uneducated: Vec<u32> = world
+                .tiles
+                .iter()
+                .map(|t| {
+                    if t.kind == TileKind::ZoneR {
+                        (t.density as u32) * 10
+                    } else {
+                        0
+                    }
+                })
+                .collect();
+
+            let mut educated_residents: u32 = 0;
+            for s_idx in 0..(w * h) {
+                let st = world.tiles[s_idx];
+                if st.kind == TileKind::School && is_service_active(&st) {
+                    let mut seats = SCHOOL_CAPACITY;
+                    let (sx, sy) = (s_idx % w, s_idx / w);
+                    let y0 = sy.saturating_sub(SCHOOL_RADIUS);
+                    let y1 = (sy + SCHOOL_RADIUS).min(h - 1);
+                    let x0 = sx.saturating_sub(SCHOOL_RADIUS);
+                    let x1 = (sx + SCHOOL_RADIUS).min(w - 1);
+                    'school: for y in y0..=y1 {
+                        for x in x0..=x1 {
+                            let d = x.abs_diff(sx) + y.abs_diff(sy);
+                            if d == 0 || d > SCHOOL_RADIUS {
+                                continue;
+                            }
+                            let idx = y * w + x;
+                            if uneducated[idx] > 0 {
+                                let take = seats.min(uneducated[idx]);
+                                uneducated[idx] -= take;
+                                seats -= take;
+                                educated_residents += take;
+                                if seats == 0 {
+                                    break 'school;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut powered_res: u32 = 0;
+            let mut watered_res: u32 = 0;
+            let mut safe_res: u32 = 0;
+            let mut lv_weighted: u64 = 0;
+            let mut pol_weighted: u64 = 0;
+
+            for t in &world.tiles {
+                if t.kind == TileKind::ZoneR && t.density > 0 {
+                    let res = (t.density as u32) * 10;
+                    if t.powered {
+                        powered_res += res;
+                    }
+                    if t.watered {
+                        watered_res += res;
+                    }
+                    if t.fire_intensity == 0
+                        && t.water_depth < crate::hydrology::ZONE_FLOOD_THRESHOLD
+                    {
+                        safe_res += res;
+                    }
+                    lv_weighted += (t.land_value as u64) * (res as u64);
+                    pol_weighted += (t.pollution as u64) * (res as u64);
+                }
+            }
+
+            let total_res = world.residents;
+            let powered_pct = ((powered_res * 100) / total_res) as i32;
+            let watered_pct = ((watered_res * 100) / total_res) as i32;
+            let safe_pct = ((safe_res * 100) / total_res) as i32;
+            let edu_pct = ((educated_residents.min(total_res) * 100) / total_res) as i32;
+            let avg_lv = (lv_weighted / total_res as u64) as i32;
+            let avg_pol = (pol_weighted / total_res as u64) as i32;
+
+            let score: i32 = 40
+                + (powered_pct * 15) / 100
+                + (watered_pct * 15) / 100
+                + (safe_pct * 15) / 100
+                + (edu_pct * 10) / 100
+                + (7 - world.tax_rate as i32) * 3
+                - (world.unemployment_rate as i32) / 3
+                + (avg_lv - 50) / 5
+                - avg_pol / 5;
+            world.happiness = score.clamp(0, 100) as u8;
+        }
     }
 }

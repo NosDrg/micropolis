@@ -1,4 +1,4 @@
-use crate::tile::{is_service_active, TileKind};
+use crate::tile::{is_service_active, Tile, TileKind};
 use crate::world::World;
 
 pub const POWER_FIRE_THRESHOLD: u8 = 50;
@@ -14,6 +14,11 @@ pub fn is_flammable(kind: TileKind) -> bool {
     )
 }
 
+pub fn is_tile_flammable(tile: &Tile, temperature: i8) -> bool {
+    is_flammable(tile.kind)
+        || (tile.kind == TileKind::Park && temperature >= 30 && tile.soil_moisture < 10)
+}
+
 pub fn update_fire(world: &mut World) {
     if !world.tiles.iter().any(|t| t.fire_intensity > 0) {
         return;
@@ -26,7 +31,7 @@ pub fn update_fire(world: &mut World) {
 
     for idx in 0..world.tiles.len() {
         let t = world.tiles[idx];
-        if !is_flammable(t.kind) {
+        if !is_tile_flammable(&t, world.temperature) {
             next_fire[idx] = 0;
             continue;
         }
@@ -50,7 +55,7 @@ pub fn update_fire(world: &mut World) {
         for x in 0..w {
             let idx = y * w + x;
             let t = world.tiles[idx];
-            if !is_flammable(t.kind) || t.fire_intensity < FIRE_SPREAD_THRESHOLD {
+            if !is_tile_flammable(&t, world.temperature) || t.fire_intensity < FIRE_SPREAD_THRESHOLD {
                 continue;
             }
             for (dx, dy) in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)] {
@@ -61,7 +66,7 @@ pub fn update_fire(world: &mut World) {
                 }
                 let ni = ny as usize * w + nx as usize;
                 let nt = world.tiles[ni];
-                if !is_flammable(nt.kind) || nt.water_depth >= 5 {
+                if !is_tile_flammable(&nt, world.temperature) || nt.water_depth >= 5 {
                     continue;
                 }
                 let dot = dx * (wx as i32) + dy * (wy as i32);

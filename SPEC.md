@@ -1,40 +1,101 @@
 # City Simulation Workspace Spec
 
-## Workspace Layout
+## Workspace Architecture & Principles
 - `Cargo.toml` — Cargo workspace root (`resolver = "2"`).
-- `crates/sim-core` — Headless, deterministic simulation core (`tile`, `world`, `command`, `terrain`, `weather`, `hydrology`, `fire`, `systems`, `traffic`).
-- `crates/sim-api` — JSON-serializable AI/agent & snapshot API wrapping `sim-core`.
+- `crates/sim-core` — Headless, deterministic simulation engine (`tile`, `world`, `command`, `terrain`, `weather`, `hydrology`, `fire`, `systems`, `traffic`).
+- `crates/sim-api` — JSON-serializable agent/session API (`Session`, `ActionAck`, `CitySummary`, `RegionView`, `WorldSnapshot`).
+- `crates/sim-api/src/bin/sim-cli.rs` — Headless NDJSON CLI runner (`sim-cli`).
+- **Core Principles**:
+  - **Determinism**: Explicit `ChaCha8Rng` seeded via `u64` (serialized with `serde1` for bit-exact save/load replay).
+  - **Flat Arrays & Scratch Buffers**: Row-major `Vec<Tile>` (`index = y * width + x`, origin `(0, 0)` top-left, `0 <= x < width`, `0 <= y < height`) with reusable `#[serde(skip)]` scratch buffers.
+  - **Minimal Dependencies**: Only `serde`, `serde_json`, `rand`, and `rand_chacha`.
 
-## Core Structs & Enums (`sim-core`)
-- `TileKind`: `Empty`, `Water`, `Road`, `PowerLine`, `PowerPlant`, `WaterPump`, `ZoneR`, `ZoneC`, `ZoneI`, `Park`, `FireStation`, `School`.
-- `Tile`: `kind`, `elevation`, `density`, `powered`, `watered`, `pollution`, `land_value`, `traffic`, `water_depth: u16`, `voltage: u8`, `water_pressure: u8`, `fire_intensity: u8`.
+## Core Data Structures (`sim-core`)
+- `TileKind` (`#[default] Empty`): `Empty`, `Water`, `Road`, `PowerLine`, `PowerPlant`, `WaterPump`, `ZoneR`, `ZoneC`, `ZoneI`, `Park`, `FireStation`, `School`.
+- `Tile`: `kind: TileKind`, `elevation: u8`, `density: u8`, `powered: bool`, `watered: bool`, `pollution: u8`, `land_value: u8`, `traffic: u8`, `water_depth: u16`, `voltage: u8`, `water_pressure: u8`, `fire_intensity: u8`, `soil_moisture: u8` (`0..=100`).
 - `Commuter`: `home: (usize, usize)`, `work: (usize, usize)`, `path: Vec<(usize, usize)>`, `delay: u8`.
-- `World`: `width`, `height`, `tiles: Vec<Tile>`, `tick: u64`, `funds: i64`, `rng: ChaCha8Rng`, `commuters: Vec<Commuter>`, `rain_intensity: u8`, `wind: (i8, i8)`, `dynamic_weather: bool`, `season: Season`, `temperature: i8`, `tax_rate: u8` (0..=20, default 7), `debt: i64` (cap `10_000`), `happiness: u8` (0..=100, default 70).
-  - Deterministic RNG seeded explicitly via `World::new(w, h, seed)`.
-  - Methods: `get_tile`, `set_tile`, `set_elevation`, `set_wind`, `set_dynamic_weather`, `set_temperature`, `ignite`, `with_terrain` / `generate_terrain` (deterministic value-noise heightmap `1..=5` + meandering `Water` river at `elevation = 0`), `step(&mut self, ticks: u32)`, `apply_command`, `to_json`, `from_json` (validates dimensions, `tax_rate <= 20`, `wind` in `-1..=1`).
-- `Command`: `Build { x, y, kind }`, `Bulldoze { x, y }`, `Step { ticks }`, `SetTaxRate { rate }`, `IssueBond { amount }`, `RepayBond { amount }`.
+- `Season` (`#[default] Spring`): `Spring`, `Summer`, `Autumn`, `Winter`.
+- `World`:
+  - Fields (defaults in `World::new(w, h, seed)`): `width: usize`, `height: usize`, `tiles: Vec<Tile>`, `tick: u64` (`0`), `funds: i64` (`0`), `rng: ChaCha8Rng`, `commuters: Vec<Commuter>`, `rain_intensity: u8` (`0`), `wind: (i8, i8)` (`(0, 0)`), `dynamic_weather: bool` (`false`), `season: Season` (`Spring`), `temperature: i8` (`22`), `tax_rate: u8` (`7`, range `0..=20`), `debt: i64` (`0`, cap `MAX_DEBT = 10_000`), `happiness: u8` (`70`, range `0..=100`), `residents: u32` (`0`), `jobs: u32` (`0`), `employed: u32` (`0`), `unemployment_rate: u8` (`0`, range `0..=100`), `r_demand: i16` (`50`), `c_demand: i16` (`50`), `i_demand: i16` (`50`) (each clamped `-100..=100`).
+  - Methods: `new`, `with_terrain`, `generate_terrain`, `index`, `get_tile`, `set_tile`, `set_elevation`, `set_wind` (clamps to `-1..=1`), `set_dynamic_weather`, `set_temperature`, `ignite` (flammable tiles only, capped at `100`), `step(&mut self, ticks: u32)`, `apply_command`, `to_json`, `from_json`.
+- `Command`:
+  - `Build { x, y, kind }` — sets `tile.kind` in-place.
+  - `Bulldoze { x, y }` — resets tile to `Tile::default()` while preserving `elevation`.
+  - `Step { ticks }` — advances simulation by `ticks`.
+  - `SetTaxRate { rate }` — requires `rate <= 20`.
+  - `IssueBond { amount }` — requires `amount > 0` and `debt + amount <= 10_000`; adds to `debt` and `funds`.
+  - `RepayBond { amount }` — requires `amount > 0`, `amount <= debt`, `funds >= amount`; subtracts from `debt` and `funds`.
+- Active service helper (`is_service_active`): `powered && watered && water_depth < 15 && fire_intensity < 50`.
 
-## Simulation Systems (`weather.rs`, `hydrology.rs`, `fire.rs`, `systems.rs`, `traffic.rs`)
-Executed every tick in `World::step()` in order:
-1. `update_weather`: When `dynamic_weather` is enabled, cycles `Season` (`Spring/Summer/Autumn/Winter`) every `100` ticks and samples `temperature`, `rain_intensity`, and `wind` every `20` ticks. Temperature feeds into power (`>= 32°C` or `<= 5°C`: `+2` HVAC demand on `ZoneR/C`), hydrology (`>= 30°C`: `+1` evaporation; `<= 0°C`: halved absorption), and fire (`>= 32°C` dry: `+4` spread; `<= 5°C`: `-4`).
-2. `update_hydrology`: Adds `rain_intensity` to non-`Water` tiles, applies soil absorption (`Park` -5, `Empty` -3, `ZoneR/C/I` -1, impervious 0; halved if `<= 0°C`, `+1` evaporation if `>= 30°C`), runs double-buffered downhill surface flow (`H = elevation * 10 + water_depth`), and drains `Water` sinks (`water_depth = 0`).
-3. `update_power`: Per conductive connected component, runs iterative multi-source Dijkstra from non-flooded (`water_depth < 15`), non-burning (`fire_intensity < 50`), non-tripped `PowerPlant`s (`voltage = 100`, drop `2` per `PowerLine`/`PowerPlant`, `4` per other conductive tile, cutoff `< 60`). Computes effective load `demand * 100 / voltage` (`WaterPump` = 5, `FireStation`/`School` = 4, `ZoneR/C/I` = `1 + 2 * density`); plants exceeding `PLANT_CAPACITY` (`100`) trip and trigger cascading re-evaluation.
-4. `update_water`: Multi-source Dijkstra from `powered` `WaterPump` tiles adjacent to `Water` (`pressure = 100`, cutoff `< 20`, capacity `60` tiles/pump) over `WaterPump`, `Road`, `ZoneR/C/I`, `FireStation`, `School`; pressure drop is `1` downhill, `2` flat, and `2 + 15 * delta_elev` uphill.
-5. `update_fire`: Double-buffered fire & wind spread (`wind: (i8, i8)` in `-1..=1`). Flammable kinds (`ZoneR/C/I`, `PowerPlant`, `School`) suppress under flood/rain (`water_depth >= 5` or `rain_intensity >= 3`: -25), water pressure (`watered`: -10), or active `FireStation` (`-20` within radius `6`), else burn (`+8`, or `-15` if zone `density == 0`). Spreads at `fire_intensity >= 30` to flammable neighbors (`water_depth < 5`) biased by wind dot product; every 5 ticks `fire_intensity >= 60` reduces zone `density` by 1.
-6. `update_traffic`: Every `5` ticks, spawns commuters from `ZoneR` (by `density`) to nearest reachable `ZoneC`/`ZoneI` via congestion-aware A* (`find_road_path`; roads with `water_depth >= 20` are impassable, `>= 10` add `+50` cost), accumulates road `traffic` (max `255`), and records commuter `delay` on congested roads (`traffic > 10`).
-7. `update_environment`: `PowerPlant`, `ZoneI` (`density + 1`), and burning tiles (`fire_intensity > 0`) emit pollution diffused asymmetrically along `world.wind` (`dist <= 6`, `eff_dist_2x = 2 * dist - dot <= 8`); congested roads (`traffic > 15`) add `+5` local pollution; `Park` absorbs pollution within radius `2` (-25/-15/-8) and boosts `land_value` within radius `3` (+20/+12/+6); active `School` boosts `land_value` within radius `5` (+15/+8); `land_value` starts at `50`, boosted near `Water`, `Park`, `School`, reduced by `pollution`.
-8. `update_zones_and_economy`:
-   - Every `5` ticks: `ZoneR/C/I` grow `density` (max `5`) if `powered && watered`, `water_depth < 10`, `fire_intensity == 0`, `happiness >= 35`, and road-adjacent (weighted by `land_value`, RCI balance; high adjacent `traffic > 15` penalizes `ZoneR` growth and adds local pollution); decay if unpowered, unwatered, flooded (`water_depth >= 10`), or `happiness < 20`.
-   - Every `10` ticks: `funds +=` `base_tax * tax_rate / 7` minus upkeep (`Road`/`Park`: 1, `School`: 4, `FireStation`: 5, `WaterPump`: 10, `PowerPlant`: 15) minus bond interest (`1%` of `debt`, min `1`); updates `happiness` from tax rate, active `School`s (`+3` each, cap `+15`), unserviced zones, hazards, and average zone `land_value`/`pollution`.
-   - Active services (`powered && watered && water_depth < 15 && fire_intensity < 50`, demand `4`, impervious): `FireStation` (non-flammable) suppresses `-20` fire within radius `6`; `School` (flammable) boosts `land_value` within radius `5` (`+15` dist 1–2, `+8` dist 3–5).
+## `World::step()` Execution Order
+Each tick increments `tick += 1`, advances `rng` by one `u64`, and runs:
 
-## AI & Snapshot API (`sim-api`)
-- `Session`: holds `World` + `seed` (`Session::new(w, h, seed)`).
-- `apply_json_command(&mut self, json: &str) -> Result<ActionAck, String>`: accepts single or batch `Command` JSON.
-- `get_summary(&self) -> CitySummary`: compact metrics (`tick`, `funds`, `population`, `rci_counts`, `unpowered_zones`, `unwatered_zones`, `congested_roads`, `avg_land_value`, `avg_pollution`).
-- `inspect_region(&self, x, y, radius) -> RegionView`: bounded local tile slice.
-- `get_snapshot(&self) -> WorldSnapshot`: flat arrays (`kinds`, `densities`, `powered`, `watered`, `traffic`).
+1. **`weather::update_weather`**:
+   - Active only when `dynamic_weather == true`.
+   - Cycles `season` every `TICKS_PER_SEASON = 100` ticks (`(tick / 100) % 4`: Spring -> Summer -> Autumn -> Winter).
+   - Samples `temperature`, `rain_intensity`, and `wind` every `WEATHER_SHIFT_INTERVAL = 20` ticks:
+     - `Spring`: `16..=24°C`, 45% rain (`1..=2`), wind `-1..=1`.
+     - `Summer`: `28..=40°C`, 15% rain (`1`), wind `-1..=1`.
+     - `Autumn`: `14..=22°C`, 60% rain (`1..=4`), non-zero 8-direction wind.
+     - `Winter`: `-6..=8°C`, 40% rain (`1..=2`), wind `-1..=1`.
+2. **`hydrology::update_hydrology`**:
+   - Early-exits if `rain_intensity == 0` and all tiles have `water_depth == 0 && soil_moisture == 0`.
+   - Adds `rain_intensity` to non-`Water` tiles; absorbs into `soil_moisture` up to saturation cap (`Park`: max `4`/tick, cap `45`; `Empty`: max `3`/tick, cap `30`; all other kinds: `0`; max absorption halved when `temperature <= 0°C`), plus evaporation (`+1` when `temperature >= 30°C`).
+   - Double-buffered downhill flow using hydraulic head `H = elevation * 10 + water_depth`: sends `depth / 2` proportionally to lower orthogonal neighbors (remainder to steepest). `Water` tiles always drain to `water_depth = 0`, `soil_moisture = 0`.
+   - Subsurface drying: tiles with `water_depth == 0 && soil_moisture > 0` reduce `soil_moisture` by `1`/tick (`2`/tick when `temperature >= 30°C`).
+   - Flood thresholds: `ZONE_FLOOD_THRESHOLD = 10`, `ROAD_SLOW_THRESHOLD = 10` (`ROAD_FLOOD_PENALTY = 50`), `POWER_FLOOD_THRESHOLD = 15`, `ROAD_IMPASSABLE_THRESHOLD = 20`.
+3. **`systems::update_power`**:
+   - Conductive kinds: `PowerPlant`, `PowerLine`, `WaterPump`, `ZoneR`, `ZoneC`, `ZoneI`, `FireStation`, `School`.
+   - Per conductive connected component, runs iterative multi-source Dijkstra from non-flooded (`water_depth < 15`), non-burning (`fire_intensity < 50`), non-tripped `PowerPlant`s (`voltage = 100`, `MIN_VOLTAGE = 60`, drop `DROP_LINE = 2` per `PowerLine`/`PowerPlant`, `DROP_ZONE = 4` per other conductive tile).
+   - Tile demand: `WaterPump = 5`, `FireStation`/`School = 4`, `ZoneR`/`ZoneC = 1 + 2 * density + hvac` (`hvac = 2` when `temperature >= 32°C` or `<= 5°C`), `ZoneI = 1 + 2 * density`. Effective load per tile: `demand * 100 / voltage`.
+   - Tiered load shedding before tripping (`PLANT_CAPACITY = 100`): Tier 1 (`WaterPump`, `FireStation`, `School`), Tier 2 (`ZoneR`), Tier 3 (`ZoneC`, `ZoneI`). Sheds Tier 3 first, then Tier 2 (shed tiles end with `powered = false, voltage = 0` while staying conductive); only trips overloaded plants if still overloaded on Tier 1 alone.
+4. **`systems::update_water`**:
+   - Conductive kinds: `WaterPump`, `Road`, `ZoneR`, `ZoneC`, `ZoneI`, `FireStation`, `School`.
+   - Multi-source Dijkstra from `powered` `WaterPump`s orthogonally adjacent to `Water` (`PUMP_PRESSURE = 100`, `MIN_PRESSURE = 20`, `PUMP_CAPACITY = 60` tiles/pump).
+   - Pressure drop per step: `FRICTION_DOWN = 1` downhill, `FRICTION_FLAT = 2` flat, `2 + 15 * delta_elev` (`UPHILL_PENALTY = 15`) uphill.
+5. **`fire::update_fire`**:
+   - Early-exits if no tile has `fire_intensity > 0`. Double-buffered.
+   - Flammable kinds: `ZoneR`, `ZoneC`, `ZoneI`, `PowerPlant`, `School`, plus `Park` during dry heatwaves (`temperature >= 30°C && soil_moisture < 10`); otherwise `Park`, `Road`, `FireStation`, etc. act as firebreaks.
+   - Burning tiles: flood/rain (`water_depth >= 5` or `rain_intensity >= 3`) `-25`; `watered` `-10`; else `PowerPlant` or `density > 0` `+8` (cap 100); else `-15`.
+   - Spread (`fire_intensity >= FIRE_SPREAD_THRESHOLD (30)` to orthogonal flammable neighbors with `water_depth < 5`): `delta = 8 + 4 * target.density + wind_mod (+14 downwind / -10 upwind / 0 cross) + temp_mod (+4 if >= 32°C & rain == 0, -4 if <= 5°C) - water_mod (12 if target.watered)`.
+   - Active `FireStation`s subtract `20` from `fire_intensity` within Manhattan radius `FIRE_STATION_RADIUS = 6`.
+   - Every `FIRE_DAMAGE_INTERVAL = 5` ticks (`tick > 0`), `ZoneR/C/I` with `fire_intensity >= FIRE_DAMAGE_THRESHOLD (60)` lose `1` density.
+6. **`traffic::update_traffic`**:
+   - Runs every `TRAFFIC_INTERVAL = 5` ticks (`tick > 0`); clears `traffic` and `commuters`.
+   - For each `ZoneR` (`density > 0`), routes to nearest reachable `ZoneC`/`ZoneI` (by Manhattan distance, tie-broken by `y`, `x`) via congestion-aware A* (`step_cost = 1 + traffic + (50 if water_depth >= 10 else 0)`; roads with `water_depth >= 20` are impassable).
+   - Spawns `density` commuters along the path, incrementing road `traffic` (saturating at `255`), and sets each commuter's `delay` to the count of path tiles with `traffic > CONGESTION_THRESHOLD (10)`.
+7. **`systems::update_environment`**:
+   - Pollution emitters: `PowerPlant` (`20 * (density + 1)`), `ZoneI` (`12 * (density + 1)`), burning tiles (`+30`). Diffused asymmetrically along `wind` for Manhattan `dist <= 6` where `eff_dist_2x = 2 * dist - dot <= 8` (`dot` clamped to `-dist..=dist`), adding `base_emit * (9 - eff_dist_2x) / 9`.
+   - Congested roads (`traffic > 15`) add `+5` pollution to self and orthogonal neighbors.
+   - `Park`: absorbs pollution within Manhattan radius `2` (`-12` at d=0, `-6` at d=1, `-2` at d=2) and boosts `land_value` within radius `3` (`+15` d=1, `+8` d=2, `+4` d=3).
+   - Active `School`: boosts `land_value` within Manhattan radius `5` (`+15` d=1..=2, `+8` d=3..=5).
+   - `Water`: boosts `land_value` within Manhattan radius `3` by `30 / min_water_dist`.
+   - `land_value = (BASE_LAND_VALUE (50) + water_bonus + park_bonus + school_bonus - pollution).clamp(0, 255)`.
+8. **`systems::update_zones_and_economy`**:
+   - **Population, Employment & RCI Demand** (recomputed every tick, and refreshed after growth):
+     - Per-tile capacity: `ZoneR` residents = `density * 10`, `ZoneC` jobs = `density * 8`, `ZoneI` jobs = `density * 12`.
+     - `workforce = (residents * 60) / 100`, `employed = workforce.min(jobs)`, `unemployment_rate = if workforce == 0 { 0 } else { (workforce - employed) * 100 / workforce }`.
+     - `tax_mod = (7 - tax_rate) * 8`; `r_demand = (40 + tax_mod + (happiness - 50) + if jobs >= workforce { 25 } else { -unemployment_rate }).clamp(-100, 100)`; `c_demand = (20 + tax_mod + (residents / 10).min(50) - (c_jobs / 8).min(50)).clamp(-100, 100)`; `i_demand = (30 + tax_mod + if workforce > jobs { 30 } else { 0 } - (i_jobs / 12).min(40)).clamp(-100, 100)`.
+   - Every `ZONE_GROWTH_INTERVAL = 5` ticks (`tick > 0`):
+     - `ZoneR/C/I` decay (`density -= 1`) if `!powered || !watered || water_depth >= 10 || happiness < 20`.
+     - Otherwise grow (`density += 1`, max `MAX_DENSITY = 5`) if matching demand (`r_demand` / `c_demand` / `i_demand`) `> 0` (plus `happiness >= 35` for `ZoneR`), adjacent to `Road`, and `fire_intensity == 0`, with chance `((land_value / 2) + rci_bonus - traffic_penalty).clamp(5, 95)%` (`rci_bonus = 30` when RCI balanced else `10`; `traffic_penalty = 25` for `ZoneR` if max adjacent road `traffic > 15`).
+   - Every `ECONOMY_INTERVAL = 10` ticks (`tick > 0`):
+     - `tax_income = (sum((density + 1) * 5) * tax_rate) / 7`.
+     - Upkeep: `Road`/`Park` = 1, `School` = 4, `FireStation` = 5, `WaterPump` = 10, `PowerPlant` = 15.
+     - Interest: if `debt > 0`, `(debt / 100).max(1)` (1%, min 1). `funds += tax_income - upkeep - interest`.
+     - **School Coverage**: each active `School` distributes `SCHOOL_CAPACITY = 80` seats deterministically (by tile index order) to `ZoneR` tiles within Manhattan radius `SCHOOL_RADIUS = 5`, yielding `educated_residents` (capped at `residents`).
+     - **Population-Weighted Happiness**: if `residents == 0`, `(70 + (7 - tax_rate) * 3).clamp(0, 100)`; otherwise weighted across `ZoneR` residents (`powered_pct`, `watered_pct`, `safe_pct` where `fire_intensity == 0 && water_depth < 10`, `edu_pct`, `avg_lv`, `avg_pol`): `(40 + (powered_pct * 15) / 100 + (watered_pct * 15) / 100 + (safe_pct * 15) / 100 + (edu_pct * 10) / 100 + (7 - tax_rate) * 3 - unemployment_rate / 3 + (avg_lv - 50) / 5 - avg_pol / 5).clamp(0, 100)`.
 
-## Coordinate Conventions
-- 2D grid with origin `(0, 0)` at top-left; bounds `0 <= x < width`, `0 <= y < height`.
-- Row-major flat storage: `index = y * width + x`.
+## Terrain Generator & Save/Load Invariants
+- **`terrain::generate_terrain`** (`World::with_terrain` / `World::generate_terrain`): Deterministic coarse value-noise grid (`(w/4).max(2)+1` x `(h/4).max(2)+1`) with bilinear interpolation + 2 passes of 3x3 box smoothing, normalized to `elevation 1..=5` (`Empty`). Carves a continuous orthogonally connected meandering `Water` river (`elevation = 0`) from `x = 0` to `x = w - 1` (35% chance of 2-tile width) and clamps adjacent riverbanks to `elevation <= 2`.
+- **Save/Load Invariants** (`World::from_json`, `Session::from_json`): Rejects invalid JSON, `tiles.len() != width * height`, `tax_rate > 20`, or `wind` components outside `-1..=1`. Serializes `ChaCha8Rng` state for exact post-reload determinism.
+
+## `sim-api` & `sim-cli` Contracts
+- **`Session`**: wraps `world: World` and `seed: u64` (`new`, `with_terrain`, `to_json`, `from_json`).
+- **`apply_json_command(&mut self, json: &str) -> Result<ActionAck, String>`**: accepts a single `Command` or JSON array of `Command`s; returns `ActionAck { applied, tick, funds }`.
+- **`get_summary(&self) -> CitySummary`**: `tick`, `funds`, `population` (`sum(ZoneR.density * 10)`), `rci_counts` (`[R, C, I]`), `unpowered_zones`, `unwatered_zones`, `congested_roads` (`traffic > 10`), `avg_land_value`, `avg_pollution`, `season`, `temperature`, `rain_intensity`, `wind`, `tax_rate`, `debt`, `happiness`, `flooded_tiles` (`water_depth >= 10`), `burning_tiles` (`fire_intensity > 0`), `park_count`, `fire_station_count`, `school_count`.
+- **`inspect_region(&self, x, y, radius) -> RegionView`**: clamped square slice `{ x0, y0, width, height, tiles }`.
+- **`get_snapshot(&self) -> WorldSnapshot`**: global state (`width`, `height`, `tick`, `funds`, `season`, `temperature`, `rain_intensity`, `wind`, `tax_rate`, `debt`, `happiness`) + flat arrays (`kinds`, `densities`, `powered`, `watered`, `traffic`, `elevations`, `water_depths`, `voltages`, `water_pressures`, `fire_intensities`).
+- **`sim-cli` Flags & NDJSON Behavior**:
+  - `--width <usize>` (default `32`), `--height <usize>` (default `32`), `--seed <u64>` (default `42`), `--terrain` (use procedural terrain), `--load <path>` (load saved `Session` JSON, overriding dimensions/seed/terrain), `--input <path>` (NDJSON command file; defaults to `stdin`), `--save <path>` (write final `Session` JSON), `--every <u64>` (`N > 0`: emit `CitySummary` every `N` ticks during `Step`; `0`: emit after every input line; omitted: emit once at end).
+  - Reads NDJSON (single `Command` or JSON array per non-empty line) and emits `CitySummary` JSON lines to `stdout`.

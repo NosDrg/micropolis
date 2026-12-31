@@ -8,7 +8,12 @@ pub const ROAD_FLOOD_PENALTY: u32 = 50;
 pub const ZONE_FLOOD_THRESHOLD: u16 = 10;
 
 pub fn update_hydrology(world: &mut World) {
-    if world.rain_intensity == 0 && !world.tiles.iter().any(|t| t.water_depth > 0) {
+    if world.rain_intensity == 0
+        && !world
+            .tiles
+            .iter()
+            .any(|t| t.water_depth > 0 || t.soil_moisture > 0)
+    {
         return;
     }
 
@@ -26,23 +31,24 @@ pub fn update_hydrology(world: &mut World) {
     let frozen = world.temperature <= 0;
     let evap: u16 = if world.temperature >= 30 { 1 } else { 0 };
     for tile in &mut world.tiles {
-        let base_absorb: u16 = match tile.kind {
+        let (base_absorb, cap): (u16, u8) = match tile.kind {
             TileKind::Water => {
                 tile.water_depth = 0;
+                tile.soil_moisture = 0;
                 continue;
             }
-            TileKind::Park => 5,
-            TileKind::Empty => 3,
-            TileKind::ZoneR | TileKind::ZoneC | TileKind::ZoneI => 1,
-            TileKind::Road
-            | TileKind::PowerPlant
-            | TileKind::WaterPump
-            | TileKind::PowerLine
-            | TileKind::FireStation
-            | TileKind::School => 0,
+            TileKind::Park => (4, 45),
+            TileKind::Empty => (3, 30),
+            _ => (0, 0),
         };
-        let absorb = if frozen { base_absorb / 2 } else { base_absorb };
-        tile.water_depth = tile.water_depth.saturating_sub(absorb + evap);
+        let max_absorb = if frozen { base_absorb / 2 } else { base_absorb };
+        let remaining_cap = cap.saturating_sub(tile.soil_moisture) as u16;
+        let absorbed = tile.water_depth.min(max_absorb).min(remaining_cap);
+        tile.water_depth = tile
+            .water_depth
+            .saturating_sub(absorbed)
+            .saturating_sub(evap);
+        tile.soil_moisture = tile.soil_moisture.saturating_add(absorbed as u8).min(100);
     }
 
     let mut next_depth = std::mem::take(&mut world.scratch.next_depth);
@@ -111,12 +117,17 @@ pub fn update_hydrology(world: &mut World) {
         }
     }
 
+    let dry: u8 = if world.temperature >= 30 { 2 } else { 1 };
     for (i, tile) in world.tiles.iter_mut().enumerate() {
-        tile.water_depth = if tile.kind == TileKind::Water {
-            0
+        if tile.kind == TileKind::Water {
+            tile.water_depth = 0;
+            tile.soil_moisture = 0;
         } else {
-            next_depth[i]
-        };
+            tile.water_depth = next_depth[i];
+            if tile.water_depth == 0 && tile.soil_moisture > 0 {
+                tile.soil_moisture = tile.soil_moisture.saturating_sub(dry);
+            }
+        }
     }
     world.scratch.next_depth = next_depth;
 }

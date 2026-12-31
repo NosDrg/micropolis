@@ -95,27 +95,18 @@ mod tests {
 
     #[test]
     fn cascading_overload_blackout() {
-        let mut w = World::new(11, 3, 24);
+        let mut w = World::new(11, 6, 24);
         // Two plants on one connected grid: plant A at (0,0), plant B at (10,0)
-        // 10 high-density ZoneR tiles at x=1..=5, y=1..=2 are all closer to plant A (load > 110),
-        // tripping plant A first, which shifts all load to plant B (load > 110) -> full blackout.
+        // 25 Tier-1 WaterPump tiles at x=1..=5, y=1..=5 are all closer to plant A (load > 125),
+        // tripping plant A first, which shifts all load to plant B (load > 125) -> full blackout.
         w.apply_command(Command::Build { x: 0, y: 0, kind: TileKind::PowerPlant }).unwrap();
         w.apply_command(Command::Build { x: 10, y: 0, kind: TileKind::PowerPlant }).unwrap();
         for x in 1..10 {
             w.apply_command(Command::Build { x, y: 0, kind: TileKind::PowerLine }).unwrap();
         }
-        for y in 1..=2 {
+        for y in 1..=5 {
             for x in 1..=5 {
-                w.set_tile(
-                    x,
-                    y,
-                    Tile {
-                        kind: TileKind::ZoneR,
-                        density: 5,
-                        ..Tile::default()
-                    },
-                )
-                .unwrap();
+                w.apply_command(Command::Build { x, y, kind: TileKind::WaterPump }).unwrap();
             }
         }
         systems::update_power(&mut w);
@@ -124,15 +115,15 @@ mod tests {
 
     #[test]
     fn single_power_plant_trips_on_overload() {
-        let mut w = World::new(6, 3, 25);
+        let mut w = World::new(6, 6, 25);
         w.apply_command(Command::Build { x: 0, y: 0, kind: TileKind::PowerPlant }).unwrap();
         for x in 1..6 {
             w.apply_command(Command::Build { x, y: 0, kind: TileKind::PowerLine }).unwrap();
         }
-        // 10 high-density zones (demand 11 each => >110 effective load > PLANT_CAPACITY 100)
-        for y in 1..=2 {
+        // 25 Tier-1 WaterPumps (demand 5 each => >125 effective load > PLANT_CAPACITY 100)
+        for y in 1..=5 {
             for x in 1..=5 {
-                w.set_tile(x, y, Tile { kind: TileKind::ZoneR, density: 5, ..Tile::default() }).unwrap();
+                w.apply_command(Command::Build { x, y, kind: TileKind::WaterPump }).unwrap();
             }
         }
         systems::update_power(&mut w);
@@ -141,23 +132,25 @@ mod tests {
 
     #[test]
     fn flooding_one_plant_causes_cascading_blackout() {
-        let mut w = World::new(11, 2, 26);
-        // Two plants at (0,0) and (10,0) sharing 10 high-density ZoneR tiles at x=1..=10, y=1.
-        // Split ~5 zones each (~60 load per plant <= 100): both stay online.
+        let mut w = World::new(11, 4, 26);
+        // Two plants at (0,0) and (10,0) sharing 24 Tier-1 WaterPumps at x=1..=8, y=1..=3.
+        // Split ~12 pumps each (~65 load per plant <= 100): both stay online.
         w.apply_command(Command::Build { x: 0, y: 0, kind: TileKind::PowerPlant }).unwrap();
         w.apply_command(Command::Build { x: 10, y: 0, kind: TileKind::PowerPlant }).unwrap();
         for x in 1..10 {
             w.apply_command(Command::Build { x, y: 0, kind: TileKind::PowerLine }).unwrap();
         }
-        for x in 1..=10 {
-            w.set_tile(x, 1, Tile { kind: TileKind::ZoneR, density: 5, ..Tile::default() }).unwrap();
+        for y in 1..=3 {
+            for x in 1..=8 {
+                w.apply_command(Command::Build { x, y, kind: TileKind::WaterPump }).unwrap();
+            }
         }
         systems::update_power(&mut w);
         assert!(w.get_tile(0, 0).unwrap().powered);
         assert!(w.get_tile(10, 0).unwrap().powered);
         assert!(w.get_tile(5, 1).unwrap().powered);
 
-        // Flooding plant at (0,0) shifts all 10 zones to plant at (10,0) -> overload & full blackout
+        // Flooding plant at (0,0) shifts all 24 Tier-1 pumps to plant at (10,0) -> overload & full blackout
         w.tiles[0].water_depth = hydrology::POWER_FLOOD_THRESHOLD;
         systems::update_power(&mut w);
         assert!(w.tiles.iter().all(|t| !t.powered && t.voltage == 0));
@@ -608,7 +601,7 @@ mod tests {
 
         w.set_temperature(36);
         systems::update_power(&mut w);
-        assert!(!w.get_tile(0, 0).unwrap().powered);
+        assert!(!w.get_tile(1, 1).unwrap().powered);
     }
 
     #[test]
@@ -704,8 +697,8 @@ mod tests {
         w.apply_command(Command::Build { x: 0, y: 0, kind: TileKind::PowerPlant }).unwrap();
         w.apply_command(Command::Build { x: 1, y: 0, kind: TileKind::WaterPump }).unwrap();
         w.apply_command(Command::Build { x: 1, y: 1, kind: TileKind::Water }).unwrap();
-        w.apply_command(Command::Build { x: 2, y: 0, kind: TileKind::ZoneR }).unwrap();
-        w.apply_command(Command::Build { x: 3, y: 0, kind: TileKind::ZoneR }).unwrap();
+        w.set_tile(2, 0, Tile { kind: TileKind::ZoneR, density: 3, ..Tile::default() }).unwrap();
+        w.set_tile(3, 0, Tile { kind: TileKind::ZoneR, density: 3, ..Tile::default() }).unwrap();
 
         w.step(10);
         let h_serviced = w.happiness;
@@ -817,7 +810,8 @@ mod tests {
         w.apply_command(Command::Build { x: 1, y: 0, kind: TileKind::WaterPump }).unwrap();
         w.apply_command(Command::Build { x: 1, y: 1, kind: TileKind::Water }).unwrap();
         w.apply_command(Command::Build { x: 2, y: 0, kind: TileKind::School }).unwrap();
-        w.apply_command(Command::Build { x: 3, y: 0, kind: TileKind::ZoneR }).unwrap();
+        w.set_tile(3, 0, Tile { kind: TileKind::ZoneR, density: 3, ..Tile::default() }).unwrap();
+        w.set_tile(2, 1, Tile { kind: TileKind::ZoneC, density: 3, ..Tile::default() }).unwrap();
 
         w.step(10);
         let lv_active = w.get_tile(3, 0).unwrap().land_value;
@@ -919,5 +913,202 @@ mod tests {
         // Next tick (tick 6): traffic persists, so pollution is not overwritten back to 0
         w.step(1);
         assert!(w.get_tile(4, 1).unwrap().pollution >= 5);
+    }
+
+    #[test]
+    fn population_weighted_hazard_impact() {
+        let make_world = || {
+            let mut w = World::new(8, 3, 90);
+            w.apply_command(Command::Build { x: 0, y: 0, kind: TileKind::PowerPlant }).unwrap();
+            w.apply_command(Command::Build { x: 1, y: 0, kind: TileKind::WaterPump }).unwrap();
+            w.apply_command(Command::Build { x: 1, y: 1, kind: TileKind::Water }).unwrap();
+            w.set_tile(2, 0, Tile { kind: TileKind::ZoneR, density: 4, ..Tile::default() }).unwrap();
+            w.set_tile(3, 0, Tile { kind: TileKind::ZoneC, density: 4, ..Tile::default() }).unwrap();
+            w.set_tile(7, 2, Tile { kind: TileKind::ZoneI, density: 0, ..Tile::default() }).unwrap();
+            w
+        };
+
+        let mut base = make_world();
+        base.step(10);
+        let h_base = base.happiness;
+
+        // Flooding an unpopulated ZoneI tile does NOT drop happiness
+        let mut flood_i = make_world();
+        flood_i.step(9);
+        flood_i.tiles[2 * 8 + 7].water_depth = 30;
+        flood_i.step(1);
+        assert_eq!(flood_i.happiness, h_base);
+
+        // Flooding a high-density ZoneR tile significantly drops happiness
+        let mut flood_r = make_world();
+        flood_r.step(9);
+        flood_r.tiles[2].water_depth = 30;
+        flood_r.step(1);
+        assert!(
+            flood_r.happiness + 10 <= h_base,
+            "expected significant happiness drop: flood_r={} vs base={}",
+            flood_r.happiness,
+            h_base
+        );
+    }
+
+    #[test]
+    fn school_locality_and_capacity() {
+        let build_base = |densities: &[u8]| {
+            let mut w = World::new(14, 3, 91);
+            w.apply_command(Command::Build { x: 0, y: 0, kind: TileKind::PowerPlant }).unwrap();
+            w.apply_command(Command::Build { x: 5, y: 2, kind: TileKind::PowerPlant }).unwrap();
+            w.apply_command(Command::Build { x: 1, y: 0, kind: TileKind::WaterPump }).unwrap();
+            w.apply_command(Command::Build { x: 1, y: 1, kind: TileKind::Water }).unwrap();
+            for (i, &d) in densities.iter().enumerate() {
+                w.set_tile(
+                    2 + i,
+                    0,
+                    Tile { kind: TileKind::ZoneR, density: d, ..Tile::default() },
+                )
+                .unwrap();
+            }
+            // Enough commercial jobs to keep unemployment at 0 (3 * 32 = 96 >= 160 * 60 / 100)
+            w.set_tile(2, 1, Tile { kind: TileKind::ZoneC, density: 4, ..Tile::default() }).unwrap();
+            w.set_tile(3, 1, Tile { kind: TileKind::ZoneC, density: 4, ..Tile::default() }).unwrap();
+            w.set_tile(4, 1, Tile { kind: TileKind::ZoneC, density: 4, ..Tile::default() }).unwrap();
+            w.set_tile(5, 1, Tile { kind: TileKind::PowerLine, ..Tile::default() }).unwrap();
+            w
+        };
+
+        // 1. Far school (dist > 5 from ZoneR at (2, 0)) gives 0 education happiness bonus
+        let mut no_school = build_base(&[4]);
+        no_school.step(10);
+
+        let mut far_school = build_base(&[4]);
+        // Independent power+water for school at (10, 0) (Manhattan dist 8 > 5 from (2, 0))
+        far_school.apply_command(Command::Build { x: 12, y: 0, kind: TileKind::PowerPlant }).unwrap();
+        far_school.apply_command(Command::Build { x: 11, y: 0, kind: TileKind::WaterPump }).unwrap();
+        far_school.apply_command(Command::Build { x: 11, y: 1, kind: TileKind::Water }).unwrap();
+        far_school.apply_command(Command::Build { x: 10, y: 0, kind: TileKind::School }).unwrap();
+        far_school.step(10);
+        assert!(tile::is_service_active(far_school.get_tile(10, 0).unwrap()));
+        assert_eq!(far_school.happiness, no_school.happiness);
+
+        // 2. Nearby school (dist <= 5) raises happiness
+        let mut near_school = build_base(&[4]);
+        near_school.apply_command(Command::Build { x: 3, y: 0, kind: TileKind::School }).unwrap();
+        near_school.step(10);
+        assert!(tile::is_service_active(near_school.get_tile(3, 0).unwrap()));
+        assert!(near_school.happiness > no_school.happiness);
+
+        // 3. Capacity cap: 1 school (80 seats) covers only 50% of 160 residents,
+        //    whereas 2 schools cover 100% of 160 residents.
+        let mut one_school_160 = build_base(&[4, 4, 4, 4]);
+        one_school_160.apply_command(Command::Build { x: 6, y: 0, kind: TileKind::School }).unwrap();
+        one_school_160.step(10);
+
+        let mut two_schools_160 = build_base(&[4, 4, 4, 4]);
+        two_schools_160.apply_command(Command::Build { x: 6, y: 0, kind: TileKind::School }).unwrap();
+        two_schools_160.apply_command(Command::Build { x: 6, y: 1, kind: TileKind::School }).unwrap();
+        two_schools_160.step(10);
+
+        assert_eq!(one_school_160.residents, 160);
+        assert!(
+            two_schools_160.happiness > one_school_160.happiness,
+            "second school should cover remaining residents beyond SCHOOL_CAPACITY=80"
+        );
+    }
+
+    #[test]
+    fn rci_demand_and_unemployment() {
+        let mut w = World::new(6, 2, 92);
+        w.set_tile(0, 0, Tile { kind: TileKind::ZoneR, density: 5, ..Tile::default() }).unwrap();
+        w.set_tile(1, 0, Tile { kind: TileKind::ZoneR, density: 5, ..Tile::default() }).unwrap();
+        w.step(1);
+
+        // 100 residents, 60 workforce, 0 jobs -> 100% unemployment
+        assert_eq!(w.residents, 100);
+        assert_eq!(w.jobs, 0);
+        assert_eq!(w.employed, 0);
+        assert_eq!(w.unemployment_rate, 100);
+        assert!(w.r_demand < 0, "high unemployment should lower r_demand, got {}", w.r_demand);
+        assert!(w.i_demand >= 60, "unemployed workforce should boost i_demand, got {}", w.i_demand);
+
+        let r_low_tax = w.r_demand;
+        let c_low_tax = w.c_demand;
+        let i_low_tax = w.i_demand;
+
+        // High tax_rate suppresses demand across all RCI
+        w.apply_command(Command::SetTaxRate { rate: 18 }).unwrap();
+        w.step(1);
+        assert!(w.r_demand < r_low_tax);
+        assert!(w.c_demand < c_low_tax);
+        assert!(w.i_demand < i_low_tax);
+    }
+
+    #[test]
+    fn power_load_shedding_preserves_tier1_before_tripping() {
+        let mut w = World::new(6, 3, 93);
+        w.apply_command(Command::Build { x: 0, y: 0, kind: TileKind::PowerPlant }).unwrap();
+        for x in 1..6 {
+            w.apply_command(Command::Build { x, y: 0, kind: TileKind::PowerLine }).unwrap();
+        }
+        // Tier 1 WaterPump at (5, 1) + 10 high-density Tier 3 ZoneI tiles (load > 110)
+        w.apply_command(Command::Build { x: 5, y: 1, kind: TileKind::WaterPump }).unwrap();
+        for y in 1..=2 {
+            for x in 1..=5 {
+                if (x, y) != (5, 1) {
+                    w.set_tile(x, y, Tile { kind: TileKind::ZoneI, density: 5, ..Tile::default() })
+                        .unwrap();
+                }
+            }
+        }
+        w.set_tile(0, 1, Tile { kind: TileKind::ZoneI, density: 5, ..Tile::default() }).unwrap();
+
+        systems::update_power(&mut w);
+        // Plant stays online, Tier 1 WaterPump stays powered, Tier 3 ZoneI is shed
+        assert!(w.get_tile(0, 0).unwrap().powered);
+        assert!(w.get_tile(5, 1).unwrap().powered);
+        assert!(!w.get_tile(1, 1).unwrap().powered);
+        assert_eq!(w.get_tile(1, 1).unwrap().voltage, 0);
+    }
+
+    #[test]
+    fn soil_moisture_saturation_and_drying() {
+        let mut w = World::new(2, 1, 94);
+        w.apply_command(Command::Build { x: 0, y: 0, kind: TileKind::Park }).unwrap();
+        // (1, 0) is Empty (cap 30), (0, 0) is Park (cap 45)
+        w.rain_intensity = 4;
+        for _ in 0..15 {
+            hydrology::update_hydrology(&mut w);
+        }
+        assert_eq!(w.get_tile(1, 0).unwrap().soil_moisture, 30);
+        assert_eq!(w.get_tile(0, 0).unwrap().soil_moisture, 45);
+        assert!(w.get_tile(1, 0).unwrap().water_depth > 0);
+
+        // Stop rain and drain surface water -> soil_moisture dries back down
+        w.rain_intensity = 0;
+        w.tiles[0].water_depth = 0;
+        w.tiles[1].water_depth = 0;
+        let m_before = w.get_tile(0, 0).unwrap().soil_moisture;
+        hydrology::update_hydrology(&mut w);
+        assert_eq!(w.get_tile(0, 0).unwrap().soil_moisture, m_before - 1);
+    }
+
+    #[test]
+    fn dry_park_catches_fire_in_heatwave() {
+        // Normal temperature (22C): Park blocks fire
+        let mut w_norm = World::new(3, 1, 95);
+        w_norm.set_tile(0, 0, Tile { kind: TileKind::ZoneR, density: 2, fire_intensity: 80, ..Tile::default() }).unwrap();
+        w_norm.apply_command(Command::Build { x: 1, y: 0, kind: TileKind::Park }).unwrap();
+        w_norm.set_tile(2, 0, Tile { kind: TileKind::ZoneR, density: 2, ..Tile::default() }).unwrap();
+        w_norm.set_temperature(22);
+        fire::update_fire(&mut w_norm);
+        assert_eq!(w_norm.get_tile(1, 0).unwrap().fire_intensity, 0);
+
+        // Dry heatwave (35C, soil_moisture = 0): Park catches fire
+        let mut w_dry = World::new(3, 1, 95);
+        w_dry.set_tile(0, 0, Tile { kind: TileKind::ZoneR, density: 2, fire_intensity: 80, ..Tile::default() }).unwrap();
+        w_dry.apply_command(Command::Build { x: 1, y: 0, kind: TileKind::Park }).unwrap();
+        w_dry.set_tile(2, 0, Tile { kind: TileKind::ZoneR, density: 2, ..Tile::default() }).unwrap();
+        w_dry.set_temperature(35);
+        fire::update_fire(&mut w_dry);
+        assert!(w_dry.get_tile(1, 0).unwrap().fire_intensity > 0);
     }
 }

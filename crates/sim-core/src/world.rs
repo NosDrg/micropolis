@@ -50,6 +50,13 @@ pub struct World {
     pub tax_rate: u8,
     pub debt: i64,
     pub happiness: u8,
+    pub residents: u32,
+    pub jobs: u32,
+    pub employed: u32,
+    pub unemployment_rate: u8,
+    pub r_demand: i16,
+    pub c_demand: i16,
+    pub i_demand: i16,
     #[serde(skip)]
     pub(crate) scratch: ScratchBuffers,
 }
@@ -72,6 +79,13 @@ impl World {
             tax_rate: 7,
             debt: 0,
             happiness: 70,
+            residents: 0,
+            jobs: 0,
+            employed: 0,
+            unemployment_rate: 0,
+            r_demand: 50,
+            c_demand: 50,
+            i_demand: 50,
             scratch: ScratchBuffers::default(),
         }
     }
@@ -127,7 +141,7 @@ impl World {
         let i = self
             .index(x, y)
             .ok_or_else(|| format!("out of bounds: ({x}, {y})"))?;
-        if crate::fire::is_flammable(self.tiles[i].kind) {
+        if crate::fire::is_tile_flammable(&self.tiles[i], self.temperature) {
             self.tiles[i].fire_intensity = intensity.min(100);
         }
         Ok(())

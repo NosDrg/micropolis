@@ -106,18 +106,18 @@ fn run_scenario(seed: u64) -> ScenarioResult {
     w.set_wind(1, 0);
     step_and_track(&mut w, 300, false);
 
-    // Phase B (ticks 301..=450): rain_intensity = 3
+    // Phase B (ticks 301..=315): rain_intensity = 3 (saturates soil and floods basin)
     w.rain_intensity = 3;
     w.set_wind(1, 0);
-    step_and_track(&mut w, 150, true);
+    step_and_track(&mut w, 15, true);
 
-    // Phase C (ticks 451..=600): dry, ignite one ZoneI tile at intensity 60
+    // Phase C (ticks 316..=465): dry, ignite one ZoneI tile at intensity 60
     w.rain_intensity = 0;
     w.ignite(10, 7, 60).unwrap();
     step_and_track(&mut w, 150, false);
 
-    // Phase D (ticks 601..=1000): steady-state recovery
-    step_and_track(&mut w, 400, false);
+    // Phase D (ticks 466..=1000): steady-state recovery
+    step_and_track(&mut w, 535, false);
 
     ScenarioResult {
         world: w,

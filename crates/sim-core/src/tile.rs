@@ -31,6 +31,7 @@ pub struct Tile {
     pub voltage: u8,
     pub water_pressure: u8,
     pub fire_intensity: u8,
+    pub soil_moisture: u8,
 }
 
 pub fn is_service_active(tile: &Tile) -> bool {
