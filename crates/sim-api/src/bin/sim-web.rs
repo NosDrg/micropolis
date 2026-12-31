@@ -177,9 +177,25 @@ fn build_terrain_json(session: &Session) -> String {
     serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string())
 }
 
+#[derive(Serialize)]
+struct ErrorResponse {
+    ok: bool,
+    error: String,
+}
+
 fn write_response(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) {
+    write_response_with_extra(stream, status, content_type, "", body);
+}
+
+fn write_response_with_extra(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    extra_headers: &str,
+    body: &[u8],
+) {
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(header.as_bytes());
@@ -222,13 +238,21 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, String)>
         }
     }
 
-    let mut body = buf[header_end..].to_vec();
+    const MAX_BODY_BYTES: usize = 128 * 1024 * 1024;
+    if content_length > MAX_BODY_BYTES {
+        return None;
+    }
+
+    let mut body = Vec::with_capacity(content_length.min(16 * 1024 * 1024));
+    body.extend_from_slice(&buf[header_end..]);
+    let mut read_buf = [0u8; 65_536];
     while body.len() < content_length {
-        let n = stream.read(&mut tmp).ok()?;
+        let to_read = (content_length - body.len()).min(read_buf.len());
+        let n = stream.read(&mut read_buf[..to_read]).ok()?;
         if n == 0 {
             break;
         }
-        body.extend_from_slice(&tmp[..n]);
+        body.extend_from_slice(&read_buf[..n]);
     }
     body.truncate(content_length);
     let body_str = String::from_utf8_lossy(&body).to_string();
@@ -290,7 +314,7 @@ fn main() {
         seed_starter_city(&mut session);
     }
 
-    let terrain_json = build_terrain_json(&session);
+    let mut terrain_json = build_terrain_json(&session);
     let index_html = include_str!("../../../../web/index.html");
 
     let listener =
@@ -329,6 +353,55 @@ fn main() {
                 let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
                 write_response(&mut stream, "200 OK", "application/json", json.as_bytes());
             }
+            ("GET", "/api/save") => match session.to_json() {
+                Ok(json) => {
+                    let disp = format!(
+                        "Content-Disposition: attachment; filename=\"micropolis-v3-tick-{}.json\"\r\n",
+                        session.world.tick
+                    );
+                    write_response_with_extra(
+                        &mut stream,
+                        "200 OK",
+                        "application/json; charset=utf-8",
+                        &disp,
+                        json.as_bytes(),
+                    );
+                }
+                Err(e) => {
+                    let json = serde_json::to_string(&ErrorResponse { ok: false, error: e })
+                        .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"save failed\"}".to_string());
+                    write_response(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        "application/json",
+                        json.as_bytes(),
+                    );
+                }
+            },
+            ("POST", "/api/load") => match Session::from_json(&body) {
+                Ok(new_session) => {
+                    session = new_session;
+                    terrain_json = build_terrain_json(&session);
+                    let resp = CommandResponse {
+                        ok: true,
+                        error: None,
+                        snapshot: session.get_snapshot(),
+                        summary: session.get_summary(),
+                    };
+                    let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
+                    write_response(&mut stream, "200 OK", "application/json", json.as_bytes());
+                }
+                Err(e) => {
+                    let json = serde_json::to_string(&ErrorResponse { ok: false, error: e })
+                        .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"invalid save\"}".to_string());
+                    write_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        json.as_bytes(),
+                    );
+                }
+            },
             ("POST", "/api/command") => {
                 let (ok, error) = match session.apply_json_command(&body) {
                     Ok(_) => (true, None),

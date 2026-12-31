@@ -120,6 +120,9 @@
         <button onclick="sendStep(10)">Step +10</button>
         <button id="playBtn" class="primary" onclick="togglePlay()">Play</button>
         <button onclick="resetView()">Reset View</button>
+        <button onclick="saveCity()">Save</button>
+        <button onclick="triggerLoad()">Load</button>
+        <input type="file" id="loadFileInput" accept=".json,application/json" style="display:none" onchange="handleLoadFile(this)" />
       </div>
       <div class="field" style="margin-top:0">
         <label>CoarseGrid Heatmap (8×8)</label>
@@ -350,6 +353,64 @@ function togglePlay() {
   document.getElementById('playBtn').textContent = playing ? 'Pause' : 'Play';
   if (playing) playTimer = setInterval(() => { if (playing) sendStep(1); }, 180);
   else clearInterval(playTimer);
+}
+
+async function saveCity() {
+  try {
+    const res = await fetch('/api/save');
+    if (!res.ok) {
+      showToast('Failed to save city', 'err');
+      return;
+    }
+    const blob = await res.blob();
+    const tick = summary ? summary.tick : 0;
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `micropolis-v3-tick-${tick}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    showToast(`Saved micropolis-v3-tick-${tick}.json`, 'ok');
+  } catch (e) {
+    showToast('Save error: ' + e.message, 'err');
+  }
+}
+
+function triggerLoad() {
+  document.getElementById('loadFileInput').click();
+}
+
+async function handleLoadFile(input) {
+  const file = input.files && input.files[0];
+  if (!file) return;
+  if (playing) togglePlay();
+  try {
+    const text = await file.text();
+    const res = await fetch('/api/load', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: text
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      showToast(data.error || 'Failed to load save file', 'err');
+      return;
+    }
+    terrain = await (await fetch('/api/terrain')).json();
+    snapshot = data.snapshot;
+    summary = data.summary;
+    selectedId = null;
+    updateHUD();
+    updateInspector();
+    resetView();
+    showToast(`Loaded ${file.name} (tick ${summary.tick})`, 'ok');
+  } catch (e) {
+    showToast('Load error: ' + e.message, 'err');
+  } finally {
+    input.value = '';
+  }
 }
 
 function upgradeSelected() {
