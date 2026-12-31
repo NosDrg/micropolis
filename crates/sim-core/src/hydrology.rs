@@ -6,6 +6,7 @@ pub const ROAD_IMPASSABLE_THRESHOLD: u16 = 20;
 pub const ROAD_SLOW_THRESHOLD: u16 = 10;
 pub const ROAD_FLOOD_PENALTY: u32 = 50;
 pub const ZONE_FLOOD_THRESHOLD: u16 = 10;
+pub const SOIL_ABSORPTION: u16 = 3;
 pub const DAM_RESERVOIR_CAP: u16 = 40;
 pub const DAM_SPILLWAY_THRESHOLD: u16 = 30;
 pub const DAM_BASE_RELEASE: u16 = 6;
@@ -18,8 +19,32 @@ pub fn update_hydrology(world: &mut World) {
     let (cw, ch) = (world.coarse.width, world.coarse.height);
     let cn = cw * ch;
 
-    if world.rain_intensity > 0 {
-        world.active_hydro_chunks.fill(true);
+    let rain = world.rain_intensity as u16;
+    let net_rain_surplus: u16 = rain.saturating_sub(SOIL_ABSORPTION);
+
+    // If no river/water chunks are active yet during rain (e.g., flat basin maps without river sources),
+    // activate low-elevation (elev <= 1) basin chunks so rain can pool in basins.
+    let no_active_water = !world.active_hydro_chunks.iter().any(|&a| a);
+    if rain > 0 && no_active_water {
+        for cy in 0..ch {
+            let y0 = cy * CHUNK_SIZE;
+            let y1 = (y0 + CHUNK_SIZE).min(h);
+            for cx in 0..cw {
+                let ci = cy * cw + cx;
+                let x0 = cx * CHUNK_SIZE;
+                let x1 = (x0 + CHUNK_SIZE).min(w);
+                'basin: for y in (y0..y1).step_by(4) {
+                    for x in (x0..x1).step_by(4) {
+                        let t = world.tiles[y * w + x];
+                        if t.elevation <= 1 && !matches!(t.kind, TileKind::Water | TileKind::Bridge)
+                        {
+                            world.active_hydro_chunks[ci] = true;
+                            break 'basin;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // Fast O(chunks) early exit when no hydro chunks are active
@@ -27,7 +52,7 @@ pub fn update_hydrology(world: &mut World) {
         return;
     }
 
-    // Build halo mask (active chunks + 1-chunk orthogonal neighbors) so cross-border flow is captured
+    // Build deduplicated halo mask (active chunks + 1-chunk orthogonal neighbors) so cross-border flow is captured
     let mut proc_chunks = std::mem::take(&mut world.scratch.next_active_chunks);
     proc_chunks.clear();
     proc_chunks.resize(cn, false);
@@ -52,8 +77,8 @@ pub fn update_hydrology(world: &mut World) {
         }
     }
 
-    let source_inflow: u16 = if world.rain_intensity == 0 { 4 } else { 6 };
-    let rain = world.rain_intensity as u16;
+    let source_inflow: u16 = 4u16.saturating_add(rain.saturating_mul(2));
+    let source_cap: u16 = 30u16.saturating_add(rain.saturating_mul(4));
     let frozen = world.temperature <= 0;
     let evap: u16 = if world.temperature >= 30 { 1 } else { 0 };
 
@@ -98,16 +123,23 @@ pub fn update_hydrology(world: &mut World) {
                                 world.tiles[idx].water_depth = world.tiles[idx]
                                     .water_depth
                                     .saturating_add(source_inflow)
-                                    .min(30);
+                                    .min(source_cap);
                             }
                         }
 
-                        if rain > 0
-                            && (!matches!(world.tiles[idx].kind, TileKind::Water | TileKind::Bridge)
-                                || world.tiles[idx].elevation > 0)
-                        {
-                            world.tiles[idx].water_depth =
-                                world.tiles[idx].water_depth.saturating_add(rain);
+                        if rain > 0 {
+                            if matches!(world.tiles[idx].kind, TileKind::Water | TileKind::Bridge) {
+                                if world.tiles[idx].elevation > 0 {
+                                    world.tiles[idx].water_depth =
+                                        world.tiles[idx].water_depth.saturating_add(rain);
+                                }
+                            } else if no_active_water && world.tiles[idx].elevation <= 1 {
+                                world.tiles[idx].water_depth =
+                                    world.tiles[idx].water_depth.saturating_add(rain);
+                            } else if net_rain_surplus > 0 && world.tiles[idx].water_depth > 0 {
+                                world.tiles[idx].water_depth =
+                                    world.tiles[idx].water_depth.saturating_add(net_rain_surplus);
+                            }
                         }
 
                         let tile = &mut world.tiles[idx];

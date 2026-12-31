@@ -2539,4 +2539,106 @@ mod tests {
         }
         assert_eq!(orig.to_json().unwrap(), reloaded.to_json().unwrap());
     }
+
+    #[test]
+    fn storm_swell_and_localized_flooding_keeps_dry_chunks_inactive() {
+        let mut w_dry = World::with_terrain(128, 128, 801);
+        let mut w_storm = World::with_terrain(128, 128, 801);
+        w_storm.rain_intensity = 4;
+
+        w_dry.step(10);
+        w_storm.step(10);
+
+        let dry_water_sum: u64 = w_dry.tiles.iter().map(|t| t.water_depth as u64).sum();
+        let storm_water_sum: u64 = w_storm.tiles.iter().map(|t| t.water_depth as u64).sum();
+        assert!(
+            storm_water_sum > dry_water_sum,
+            "storm should swell river water ({storm_water_sum} > {dry_water_sum})"
+        );
+
+        let active_chunks = w_storm.active_hydro_chunks.iter().filter(|&&a| a).count();
+        let total_chunks = w_storm.active_hydro_chunks.len();
+        assert!(
+            active_chunks < total_chunks,
+            "heavy rain must not mark all {total_chunks} chunks active (got {active_chunks})"
+        );
+    }
+
+    #[test]
+    fn road_flood_threshold_drivable_below_and_blocked_at_threshold() {
+        let mut w = World::new(64, 32, 802);
+        w.apply_command(Command::Build {
+            x: 4,
+            y: 4,
+            w: 6,
+            h: 6,
+            floors: 2,
+            kind: TileKind::ZoneR,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 30,
+            y: 4,
+            w: 6,
+            h: 6,
+            floors: 2,
+            kind: TileKind::ZoneI,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 4,
+            y: 10,
+            w: 32,
+            h: 4,
+            floors: 1,
+            kind: TileKind::Road,
+        })
+        .unwrap();
+
+        // Shallow surface water below FLOOD_ROAD_THRESHOLD (2 < 3): road stays drivable
+        for y in 10..14 {
+            let idx = w.index(18, y).unwrap();
+            w.tiles[idx].water_depth = traffic::FLOOD_ROAD_THRESHOLD - 1;
+        }
+        w.tick = 5;
+        traffic::update_traffic(&mut w);
+        assert_eq!(w.commuters.len(), 1);
+        assert!(w.avg_congestion > 0);
+
+        // At FLOOD_ROAD_THRESHOLD (3): road is blocked and RouteCache is invalidated
+        for y in 10..14 {
+            let idx = w.index(18, y).unwrap();
+            w.tiles[idx].water_depth = traffic::FLOOD_ROAD_THRESHOLD;
+        }
+        w.tick = 10;
+        traffic::update_traffic(&mut w);
+        assert!(
+            w.commuters.is_empty(),
+            "road at FLOOD_ROAD_THRESHOLD must block traffic"
+        );
+    }
+
+    #[test]
+    fn save_load_v3_determinism_under_rain_and_flooding() {
+        let mut orig = World::with_terrain(64, 64, 803);
+        orig.rain_intensity = 4;
+        orig.set_wind(1, 0);
+        orig.step(10);
+
+        let saved = orig.to_json().unwrap();
+        assert!(saved.contains("\"version\":3"));
+        let mut reloaded = World::from_json(&saved).unwrap();
+
+        orig.step(30);
+        reloaded.step(30);
+
+        assert_eq!(orig.avg_congestion, reloaded.avg_congestion);
+        for (a, b) in orig.tiles.iter().zip(reloaded.tiles.iter()) {
+            assert_eq!(a.water_depth, b.water_depth);
+        }
+        for (a, b) in orig.buildings.iter().zip(reloaded.buildings.iter()) {
+            assert_eq!(a.hydro_output, b.hydro_output);
+        }
+        assert_eq!(orig.to_json().unwrap(), reloaded.to_json().unwrap());
+    }
 }

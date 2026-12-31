@@ -18,6 +18,7 @@ pub const BASE_COST_AVENUE: u32 = 8;
 pub const BASE_COST_HIGHWAY: u32 = 6;
 pub const ROUTE_CACHE_TTL: u64 = 20;
 pub const ROUTE_REROUTE_CONGESTION: u8 = 120;
+pub const FLOOD_ROAD_THRESHOLD: u16 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Commuter {
@@ -60,7 +61,9 @@ impl PartialOrd for Node {
 
 fn is_passable_road(tile: &crate::tile::Tile) -> bool {
     match tile.kind {
-        TileKind::Road | TileKind::Avenue | TileKind::Highway => tile.water_depth < 15,
+        TileKind::Road | TileKind::Avenue | TileKind::Highway => {
+            tile.water_depth < FLOOD_ROAD_THRESHOLD
+        }
         TileKind::Bridge => tile.water_depth < 30,
         _ => false,
     }
@@ -398,7 +401,7 @@ pub fn update_traffic(world: &mut World) {
             candidates.sort_unstable_by_key(|&(is_full, dist, wid, _)| (is_full, dist, wid));
 
             let mut found = None;
-            for (_, _, wid, goal_idx) in candidates {
+            for (_, _, wid, goal_idx) in candidates.into_iter().take(8) {
                 if let Some(path) = find_road_path_idx_stamped(world, start_idx, goal_idx) {
                     found = Some((wid, path));
                     break;
