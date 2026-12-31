@@ -318,6 +318,13 @@
 
       <div class="tb-sep"></div>
 
+      <div class="speed-btns" title="Utility X-Ray Views">
+        <button id="xray-power" onclick="toggleManualXray('power')">⚡ Power</button>
+        <button id="xray-water" onclick="toggleManualXray('water')">💧 Water</button>
+      </div>
+
+      <div class="tb-sep"></div>
+
       <div class="speed-btns" title="Switch 2D / 3D View (Hotkey: V)">
         <button id="view-2d" class="active" onclick="setViewMode('2d')">2D</button>
         <button id="view-3d" onclick="setViewMode('3d')">3D</button>
@@ -507,10 +514,15 @@ let prevDamageById = new Map();
 let activeAlerts = { fire: [], unpowered: [], unwatered: [], damaged: [], traffic: false };
 let alertCycleIndex = { fire: 0, unpowered: 0, unwatered: 0, damaged: 0 };
 let pulseTarget = null;
+let manualXrayMode = null, autoXrayMode = null;
+const POWER_UTILS = new Set(['PowerPlant', 'HydroDam', 'Substation', 'PowerLine']);
+const WATER_UTILS = new Set(['WaterPump', 'WaterTower', 'WaterPipe']);
+const REQ_POWER_SET = new Set(['ZoneR','ZoneC','ZoneI','School','FireStation','Hospital','WaterPump','WaterTower','GarbageFacility','Substation']);
+const REQ_WATER_SET = new Set(['ZoneR','ZoneC','ZoneI','School','FireStation','Hospital','FireHydrant']);
 let viewMode = '2d';
 let THREE_MOD = null, OrbitControls_MOD = null, GLTFLoader_MOD = null;
 let renderer3d = null, scene3d = null, camera3d = null, controls3d = null;
-let terrainGroup3d = null, buildingsGroup3d = null, terrainGrid3d = null;
+let terrainGroup3d = null, buildingsGroup3d = null, coverageGroup3d = null, terrainGrid3d = null;
 let pickableMeshes3d = [], loadedGLBs = {}, glbsLoading = false;
 let raf3d = null;
 let down3dX = 0, down3dY = 0;
@@ -624,6 +636,52 @@ function toggleDrawer(forceOpen = null) {
   btn.style.display = shouldCollapse ? 'inline-flex' : 'none';
 }
 
+function getActiveXray() {
+  return manualXrayMode || autoXrayMode;
+}
+
+function updateAutoXray() {
+  if (mode === 'build') {
+    if (POWER_UTILS.has(activeBuildKind)) autoXrayMode = 'power';
+    else if (WATER_UTILS.has(activeBuildKind)) autoXrayMode = 'water';
+    else autoXrayMode = null;
+  } else {
+    autoXrayMode = null;
+  }
+}
+
+async function syncXrayState() {
+  const active = getActiveXray();
+  const pBtn = document.getElementById('xray-power');
+  const wBtn = document.getElementById('xray-water');
+  if (pBtn) pBtn.classList.toggle('active', active === 'power');
+  if (wBtn) wBtn.classList.toggle('active', active === 'water');
+
+  if (active) {
+    const sel = document.getElementById('heatmapSelect');
+    if (sel && sel.value !== active) {
+      sel.value = active;
+      await refreshOverlay();
+    } else if (!overlayData || overlayData.layer !== active) {
+      await refreshOverlay();
+    }
+  }
+  if (viewMode === '3d') sync3DBuildings();
+  render();
+}
+
+async function toggleManualXray(kind) {
+  manualXrayMode = manualXrayMode === kind ? null : kind;
+  if (!manualXrayMode && !autoXrayMode) {
+    const sel = document.getElementById('heatmapSelect');
+    if (sel && (sel.value === 'power' || sel.value === 'water')) {
+      sel.value = 'none';
+      await refreshOverlay();
+    }
+  }
+  await syncXrayState();
+}
+
 /* Bottom Dock & Sub-bar */
 function selectCategory(cat) {
   activeCategory = cat;
@@ -655,7 +713,8 @@ function selectCategory(cat) {
     sub.classList.add('open');
     canvas.style.cursor = 'crosshair';
   }
-  render();
+  updateAutoXray();
+  syncXrayState();
 }
 
 function renderSubBar() {
@@ -701,7 +760,8 @@ function selectSubTool(kind) {
     buildFloors = Math.max(1, Math.min(maxF, buildFloors));
   }
   renderSubBar();
-  render();
+  updateAutoXray();
+  syncXrayState();
 }
 
 /* Speed & Tax Controls */
@@ -1291,6 +1351,13 @@ async function onAlertClick(cat) {
   const idx = (alertCycleIndex[cat] || 0) % list.length;
   alertCycleIndex[cat] = (idx + 1) % list.length;
   const b = list[idx];
+  if (cat === 'unpowered') {
+    manualXrayMode = 'power';
+    await syncXrayState();
+  } else if (cat === 'unwatered') {
+    manualXrayMode = 'water';
+    await syncXrayState();
+  }
   jumpToWorld(b.x + b.w / 2, b.y + b.h / 2, b.id);
   showToast(`${b.kind} #${b.id} (${idx + 1}/${list.length})`, 'ok');
 }
@@ -1443,7 +1510,8 @@ function render() {
     }
   }
 
-  // 4. Multi-tile Buildings
+  // 4. Multi-tile Buildings (with Power/Water X-Ray dimming & highlights)
+  const xray = getActiveXray();
   let hoveredBuilding = null;
   if (mode === 'bulldoze' && hoverTile) {
     hoveredBuilding = snapshot.buildings.find(
@@ -1451,23 +1519,70 @@ function render() {
     );
   }
 
+  // Active Substation / WaterTower coverage zones during X-Ray
+  if (xray === 'power') {
+    for (const b of snapshot.buildings) {
+      if (b.kind === 'Substation' && b.powered && b.damage < 100) {
+        drawCoverageCircle(b.x + b.w / 2, b.y + b.h / 2, 10 + Math.max(b.w, b.h), '#facc15', false);
+      }
+    }
+  } else if (xray === 'water') {
+    for (const b of snapshot.buildings) {
+      if (b.kind === 'WaterTower' && b.powered && b.watered && b.damage < 100) {
+        drawCoverageCircle(b.x + b.w / 2, b.y + b.h / 2, 16, '#38bdf8', false);
+      }
+    }
+  }
+
   for (const b of snapshot.buildings) {
-    if (b.floors > 1) {
+    const isPowerUtil = POWER_UTILS.has(b.kind);
+    const isWaterUtil = WATER_UTILS.has(b.kind);
+    const isPowerProblem = REQ_POWER_SET.has(b.kind) && (!b.powered || b.power_ratio < 50);
+    const isWaterProblem = REQ_WATER_SET.has(b.kind) && (!b.watered || b.water_ratio < 50);
+    const dimmed = (xray === 'power' && !isPowerUtil && !isPowerProblem)
+      || (xray === 'water' && !isWaterUtil && !isWaterProblem);
+
+    ctx.save();
+    if (dimmed) ctx.globalAlpha = 0.18;
+
+    if (b.floors > 1 && !dimmed) {
       const off = Math.min(4, b.floors * 0.35);
       ctx.fillStyle = 'rgba(0,0,0,0.45)';
       ctx.fillRect(b.x + off, b.y + off, b.w, b.h);
     }
-    ctx.fillStyle = COLORS[b.kind] || '#c9d1d9';
+    ctx.fillStyle = dimmed
+      ? '#64748b'
+      : (xray === 'power' && isPowerUtil ? '#facc15' : (xray === 'water' && isWaterUtil ? '#38bdf8' : (COLORS[b.kind] || '#c9d1d9')));
     ctx.fillRect(b.x, b.y, b.w, b.h);
 
     const needsUtil = ['ZoneR','ZoneC','ZoneI','School','FireStation','Hospital'].includes(b.kind);
-    if (hmode === 'power' && (needsUtil || b.kind === 'WaterPump' || b.kind === 'WaterTower' || b.kind === 'GarbageFacility') && !b.powered) {
+    if (xray === 'power' && isPowerProblem) {
+      ctx.fillStyle = 'rgba(248, 81, 73, 0.45)';
+      ctx.fillRect(b.x, b.y, b.w, b.h);
+      ctx.strokeStyle = '#f97316';
+      ctx.lineWidth = Math.max(0.7, 2.2 / zoom);
+      ctx.strokeRect(b.x, b.y, b.w, b.h);
+    } else if (xray === 'water' && isWaterProblem) {
+      ctx.fillStyle = 'rgba(236, 72, 153, 0.42)';
+      ctx.fillRect(b.x, b.y, b.w, b.h);
+      ctx.strokeStyle = '#ec4899';
+      ctx.lineWidth = Math.max(0.7, 2.2 / zoom);
+      ctx.strokeRect(b.x, b.y, b.w, b.h);
+    } else if (xray === 'power' && isPowerUtil) {
+      ctx.strokeStyle = '#fef08a';
+      ctx.lineWidth = Math.max(0.5, 1.5 / zoom);
+      ctx.strokeRect(b.x, b.y, b.w, b.h);
+    } else if (xray === 'water' && isWaterUtil) {
+      ctx.strokeStyle = '#7dd3fc';
+      ctx.lineWidth = Math.max(0.5, 1.5 / zoom);
+      ctx.strokeRect(b.x, b.y, b.w, b.h);
+    } else if (hmode === 'power' && REQ_POWER_SET.has(b.kind) && !b.powered) {
       ctx.fillStyle = 'rgba(248, 81, 73, 0.55)';
       ctx.fillRect(b.x, b.y, b.w, b.h);
       ctx.strokeStyle = '#ff7b72';
       ctx.lineWidth = Math.max(0.5, 1.5 / zoom);
       ctx.strokeRect(b.x, b.y, b.w, b.h);
-    } else if (hmode === 'water' && (needsUtil || b.kind === 'FireHydrant') && !b.watered) {
+    } else if (hmode === 'water' && REQ_WATER_SET.has(b.kind) && !b.watered) {
       ctx.fillStyle = 'rgba(248, 81, 73, 0.55)';
       ctx.fillRect(b.x, b.y, b.w, b.h);
       ctx.strokeStyle = '#ff7b72';
@@ -1478,7 +1593,7 @@ function render() {
       ctx.lineWidth = Math.max(0.4, 1 / zoom);
       ctx.strokeRect(b.x, b.y, b.w, b.h);
     }
-    if (b.damage > 0) {
+    if (b.damage > 0 && !dimmed) {
       ctx.strokeStyle = '#d29922';
       ctx.lineWidth = Math.max(0.5, 1.5 / zoom);
       ctx.strokeRect(b.x, b.y, b.w, b.h);
@@ -1495,13 +1610,14 @@ function render() {
       ctx.lineWidth = Math.max(0.6, 2 / zoom);
       ctx.strokeRect(b.x, b.y, b.w, b.h);
     }
-    if (zoom >= 3.5 && b.floors > 1) {
+    if (zoom >= 3.5 && b.floors > 1 && !dimmed) {
       ctx.fillStyle = '#0d1117';
       ctx.font = `bold ${Math.max(2.5, Math.min(b.w, b.h) * 0.38)}px sans-serif`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText(b.floors + 'F', b.x + b.w / 2, b.y + b.h / 2);
     }
+    ctx.restore();
 
     // 4a. On-Canvas Roof Alert Icons (skip roads/parks/powerlines/waterpipes)
     if (!['Road','Avenue','Highway','Bridge','Park','PowerLine','WaterPipe','Water','Empty'].includes(b.kind)) {
@@ -1572,7 +1688,18 @@ function render() {
     const valid = !ghostRect.err && canAfford;
 
     const cov = getCoverageSpec(ghostRect.kind, ghostRect.w, ghostRect.h, ghostRect.floors);
-    if (cov) drawCoverageCircle(ghostRect.x + ghostRect.w / 2, ghostRect.y + ghostRect.h / 2, cov.radius, cov.color);
+    if (cov) drawCoverageCircle(ghostRect.x + ghostRect.w / 2, ghostRect.y + ghostRect.h / 2, cov.radius, cov.color, true);
+    if (ghostRect.kind === 'PowerLine' || ghostRect.kind === 'WaterPipe') {
+      const col = ghostRect.kind === 'PowerLine' ? '#facc15' : '#06b6d4';
+      ctx.save();
+      ctx.fillStyle = col + '22';
+      ctx.fillRect(ghostRect.x - 2, ghostRect.y - 2, ghostRect.w + 4, ghostRect.h + 4);
+      ctx.setLineDash([5 / zoom, 4 / zoom]);
+      ctx.strokeStyle = col;
+      ctx.lineWidth = Math.max(0.6, 1.8 / zoom);
+      ctx.strokeRect(ghostRect.x - 2, ghostRect.y - 2, ghostRect.w + 4, ghostRect.h + 4);
+      ctx.restore();
+    }
 
     ctx.fillStyle = valid ? 'rgba(63, 185, 80, 0.35)' : 'rgba(248, 81, 73, 0.38)';
     ctx.fillRect(ghostRect.x, ghostRect.y, ghostRect.w, ghostRect.h);
@@ -1630,16 +1757,28 @@ function render() {
   renderMinimap();
 }
 
-function drawCoverageCircle(cx, cy, radius, color) {
+function drawCoverageCircle(cx, cy, radius, color, highlightInside = true) {
   ctx.save();
   ctx.beginPath();
   ctx.arc(cx, cy, radius, 0, Math.PI * 2);
-  ctx.fillStyle = color + '24';
+  ctx.fillStyle = color + '2e';
   ctx.fill();
-  ctx.setLineDash([5 / zoom, 4 / zoom]);
+  ctx.setLineDash([6 / zoom, 4 / zoom]);
   ctx.strokeStyle = color;
-  ctx.lineWidth = Math.max(0.5, 1.5 / zoom);
+  ctx.lineWidth = Math.max(0.6, 2 / zoom);
   ctx.stroke();
+  if (highlightInside && snapshot) {
+    ctx.setLineDash([]);
+    ctx.strokeStyle = '#3fb950';
+    ctx.lineWidth = Math.max(0.5, 1.4 / zoom);
+    for (const b of snapshot.buildings) {
+      if (!['ZoneR','ZoneC','ZoneI','School','Hospital','FireStation'].includes(b.kind)) continue;
+      const bx = b.x + b.w / 2, by = b.y + b.h / 2;
+      if (Math.hypot(bx - cx, by - cy) <= radius) {
+        ctx.strokeRect(b.x, b.y, b.w, b.h);
+      }
+    }
+  }
   ctx.restore();
 }
 
@@ -2005,6 +2144,8 @@ function init3DScene() {
 
   buildingsGroup3d = new THREE.Group();
   scene3d.add(buildingsGroup3d);
+  coverageGroup3d = new THREE.Group();
+  scene3d.add(coverageGroup3d);
   rebuild3DTerrain();
   sync3DBuildings();
   loadGLBModelsOnce();
@@ -2104,6 +2245,12 @@ function sync3DBuildings() {
   const warnTint = new THREE.Color('#f87171');
   const selTint = new THREE.Color('#bae6fd');
   const boxWarn = new THREE.Color('#7f1d1d');
+  const dimTint = new THREE.Color('#334155');
+  const powerHi = new THREE.Color('#fde047');
+  const waterHi = new THREE.Color('#38bdf8');
+  const powerProb = new THREE.Color('#ef4444');
+  const waterProb = new THREE.Color('#ec4899');
+  const xray = getActiveXray();
   const reqUtil = new Set(['ZoneR','ZoneC','ZoneI','School','FireStation','Hospital']);
   const solidKinds = new Set([
     'ZoneR','ZoneC','ZoneI','Hospital','School','PowerPlant','WaterPump',
@@ -2193,8 +2340,19 @@ function sync3DBuildings() {
         matrices[i] = dummy.matrix.clone();
 
         const c = white.clone();
-        if (b.id === selectedId) c.copy(selTint);
-        else if (b.damage > 0 || (reqUtil.has(b.kind) && (!b.powered || !b.watered))) c.copy(warnTint);
+        if (b.id === selectedId) {
+          c.copy(selTint);
+        } else if (xray === 'power') {
+          if (POWER_UTILS.has(b.kind)) c.copy(powerHi);
+          else if (REQ_POWER_SET.has(b.kind) && (!b.powered || b.power_ratio < 50)) c.copy(powerProb);
+          else c.copy(dimTint);
+        } else if (xray === 'water') {
+          if (WATER_UTILS.has(b.kind)) c.copy(waterHi);
+          else if (REQ_WATER_SET.has(b.kind) && (!b.watered || b.water_ratio < 50)) c.copy(waterProb);
+          else c.copy(dimTint);
+        } else if (b.damage > 0 || (reqUtil.has(b.kind) && (!b.powered || !b.watered))) {
+          c.copy(warnTint);
+        }
         tints[i] = c;
       }
 
@@ -2210,6 +2368,56 @@ function sync3DBuildings() {
         mesh.computeBoundingSphere();
         buildingsGroup3d.add(mesh);
         pickableMeshes3d.push(mesh);
+      }
+    }
+  }
+
+  // 3D Coverage Rings (selected coverage building + active Substation/WaterTower in X-Ray)
+  if (coverageGroup3d) {
+    while (coverageGroup3d.children.length > 0) {
+      const ch = coverageGroup3d.children.pop();
+      if (ch.geometry) ch.geometry.dispose();
+      if (ch.material) ch.material.dispose();
+    }
+    const addRing3D = (cx, cz, radius, hexColor) => {
+      const y = getTerrainMeshHeight(cx, cz) + 0.18;
+      const discGeo = new THREE.CircleGeometry(radius, 48);
+      discGeo.rotateX(-Math.PI / 2);
+      const discMat = new THREE.MeshBasicMaterial({
+        color: hexColor, transparent: true, opacity: 0.16, depthWrite: false, side: THREE.DoubleSide
+      });
+      const disc = new THREE.Mesh(discGeo, discMat);
+      disc.position.set(cx, y, cz);
+      coverageGroup3d.add(disc);
+
+      const ringGeo = new THREE.RingGeometry(Math.max(0.5, radius - 0.6), radius, 48);
+      ringGeo.rotateX(-Math.PI / 2);
+      const ringMat = new THREE.MeshBasicMaterial({
+        color: hexColor, transparent: true, opacity: 0.8, depthWrite: false, side: THREE.DoubleSide
+      });
+      const ring = new THREE.Mesh(ringGeo, ringMat);
+      ring.position.set(cx, y + 0.04, cz);
+      coverageGroup3d.add(ring);
+    };
+
+    if (selectedId) {
+      const sb = snapshot.buildings.find(x => x.id === selectedId);
+      if (sb) {
+        const cov = getCoverageSpec(sb.kind, sb.w, sb.h, sb.floors);
+        if (cov) addRing3D(sb.x + sb.w / 2, sb.y + sb.h / 2, cov.radius, cov.color);
+      }
+    }
+    if (xray === 'power') {
+      for (const b of snapshot.buildings) {
+        if (b.kind === 'Substation' && b.powered && b.damage < 100) {
+          addRing3D(b.x + b.w / 2, b.y + b.h / 2, 10 + Math.max(b.w, b.h), '#facc15');
+        }
+      }
+    } else if (xray === 'water') {
+      for (const b of snapshot.buildings) {
+        if (b.kind === 'WaterTower' && b.powered && b.watered && b.damage < 100) {
+          addRing3D(b.x + b.w / 2, b.y + b.h / 2, 16, '#38bdf8');
+        }
       }
     }
   }
