@@ -3,67 +3,155 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Micropolis v3 — Interactive Visualizer</title>
+<title>Micropolis v3 — City Builder</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
-  body {
+  html, body {
+    width: 100vw; height: 100vh; overflow: hidden;
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    background: #0f1419; color: #e6edf3;
-    display: flex; height: 100vh; overflow: hidden; user-select: none;
+    background: #0b0f14; color: #e6edf3; user-select: none;
   }
-  #sidebar {
-    width: 290px; background: #161b22; border-right: 1px solid #30363d;
-    display: flex; flex-direction: column; gap: 10px; padding: 12px;
-    overflow-y: auto; flex-shrink: 0;
+
+  /* Full-screen hero canvas */
+  #map {
+    position: fixed; inset: 0; width: 100vw; height: 100vh; display: block;
+    background: #0b0f14;
   }
-  h1 { font-size: 16px; font-weight: 700; color: #58a6ff; letter-spacing: 0.3px; }
-  .section { background: #0d1117; border: 1px solid #21262d; border-radius: 8px; padding: 10px; }
-  .section h2 { font-size: 11px; text-transform: uppercase; color: #8b949e; margin-bottom: 8px; letter-spacing: 0.6px; }
+
+  /* Translucent HUD surfaces */
+  .hud-panel {
+    background: rgba(13, 17, 23, 0.84);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    border: 1px solid rgba(48, 54, 61, 0.9);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  }
+
+  button, select, input[type="number"] {
+    background: rgba(33, 38, 45, 0.92); color: #e6edf3;
+    border: 1px solid #30363d; border-radius: 6px;
+    padding: 5px 9px; font-size: 12px; font-family: inherit;
+    transition: background 0.12s, border-color 0.12s;
+  }
+  button { cursor: pointer; display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+  button:hover { background: #30363d; border-color: #484f58; }
+  button.active { background: #1f6feb; border-color: #58a6ff; color: #fff; }
+  button.primary { background: #1f6feb; border-color: #388bfd; color: #fff; }
+  button.primary:hover { background: #388bfd; }
+  button.danger { background: #da3633; border-color: #f85149; color: #fff; }
+  button.danger:hover { background: #f85149; }
+  button.repair { background: #9e6a03; border-color: #d29922; color: #fff; }
+  button.repair:hover { background: #bb8009; }
+  select { cursor: pointer; }
+
+  /* Top Bar */
+  #topbar {
+    position: fixed; top: 10px; left: 10px; right: 10px; z-index: 20;
+    border-radius: 10px; padding: 7px 12px;
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 10px; flex-wrap: wrap;
+  }
+  .tb-group { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .brand { font-size: 14px; font-weight: 800; color: #58a6ff; letter-spacing: 0.4px; margin-right: 4px; }
+  .metric { display: flex; flex-direction: column; line-height: 1.15; }
+  .metric .m-lbl { font-size: 9px; text-transform: uppercase; color: #8b949e; letter-spacing: 0.5px; }
+  .metric .m-val { font-size: 13px; font-weight: 700; display: flex; align-items: center; gap: 4px; }
+  .delta-badge { font-size: 10px; font-weight: 600; padding: 1px 4px; border-radius: 4px; }
+  .delta-pos { background: rgba(63,185,80,0.18); color: #3fb950; }
+  .delta-neg { background: rgba(248,81,73,0.18); color: #ff7b72; }
+  .tb-sep { width: 1px; height: 24px; background: rgba(48, 54, 61, 0.9); }
+
+  /* RCI Vertical Demand Bars */
+  .rci-widget {
+    display: flex; align-items: center; gap: 5px;
+    padding: 2px 6px; border-radius: 6px; background: rgba(22, 27, 34, 0.85);
+    border: 1px solid #21262d;
+  }
+  .rci-col { display: flex; flex-direction: column; align-items: center; gap: 2px; }
+  .rci-track {
+    position: relative; width: 10px; height: 28px;
+    background: #0d1117; border-radius: 2px; overflow: hidden;
+  }
+  .rci-zero {
+    position: absolute; left: 0; right: 0; top: 50%; height: 1px;
+    background: #484f58; z-index: 2;
+  }
+  .rci-fill { position: absolute; left: 1px; right: 1px; border-radius: 1px; transition: height 0.15s, top 0.15s; }
+  .rci-lbl { font-size: 9px; font-weight: 700; color: #8b949e; line-height: 1; }
+
+  /* Tax Slider */
+  .tax-wrap { display: flex; align-items: center; gap: 6px; font-size: 11px; color: #8b949e; }
+  .tax-wrap input[type="range"] { width: 72px; accent-color: #58a6ff; cursor: pointer; }
+  .tax-val { color: #e6edf3; font-weight: 700; min-width: 28px; text-align: right; }
+
+  .speed-btns { display: flex; align-items: center; gap: 3px; }
+  .speed-btns button { padding: 4px 8px; font-size: 11px; font-weight: 600; }
+
+  /* Bottom Dock & Floating Sub-bar */
+  #dock-wrap {
+    position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%);
+    z-index: 20; display: flex; flex-direction: column; align-items: center; gap: 8px;
+    pointer-events: none;
+  }
+  #dock-wrap > * { pointer-events: auto; }
+  #sub-bar {
+    display: none; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: center;
+    padding: 6px 10px; border-radius: 10px; max-width: 92vw;
+  }
+  #sub-bar.open { display: flex; }
+  .tool-btn { padding: 5px 9px; font-size: 12px; gap: 6px; }
+  .tool-swatch { width: 10px; height: 10px; border-radius: 2px; flex-shrink: 0; border: 1px solid rgba(255,255,255,0.25); }
+  .tool-hint { font-size: 10px; color: #8b949e; }
+  .tool-btn.active .tool-hint { color: rgba(255,255,255,0.85); }
+  .sub-ctrl { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; color: #8b949e; padding-left: 6px; border-left: 1px solid #30363d; }
+  .sub-ctrl input[type="number"] { width: 52px; padding: 3px 6px; text-align: center; }
+
+  #dock {
+    display: flex; align-items: center; gap: 6px;
+    padding: 6px 8px; border-radius: 12px;
+  }
+  .dock-btn {
+    padding: 7px 11px; font-size: 12px; font-weight: 600; border-radius: 8px;
+    display: inline-flex; align-items: center; gap: 6px;
+  }
+  .hotkey {
+    font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 4px;
+    background: rgba(13, 17, 23, 0.75); border: 1px solid #30363d; color: #8b949e;
+  }
+  .dock-btn.active .hotkey { background: rgba(255,255,255,0.18); border-color: rgba(255,255,255,0.35); color: #fff; }
+
+  /* Collapsible Right Drawer */
+  #drawer-toggle {
+    position: fixed; top: 72px; right: 10px; z-index: 25;
+    padding: 6px 10px; border-radius: 8px; font-size: 11px; font-weight: 700;
+  }
+  #drawer {
+    position: fixed; top: 72px; right: 10px; bottom: 72px; width: 300px; z-index: 20;
+    border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 10px;
+    overflow-y: auto; transition: transform 0.2s ease, opacity 0.2s ease;
+  }
+  #drawer.collapsed { transform: translateX(325px); opacity: 0; pointer-events: none; }
+  .drawer-hdr { display: flex; justify-content: space-between; align-items: center; }
+  .section {
+    background: rgba(22, 27, 34, 0.78); border: 1px solid #21262d;
+    border-radius: 8px; padding: 10px;
+  }
+  .section h2 {
+    font-size: 10px; text-transform: uppercase; color: #8b949e;
+    margin-bottom: 7px; letter-spacing: 0.6px;
+  }
   .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; font-size: 12px; }
   .stat { display: flex; flex-direction: column; }
   .stat span:first-child { font-size: 10px; color: #8b949e; }
-  .stat span:last-child { font-weight: 600; font-size: 13px; }
+  .stat span:last-child { font-weight: 600; font-size: 12px; }
   .btn-row { display: flex; gap: 6px; flex-wrap: wrap; }
-  button, select, input[type="number"] {
-    background: #21262d; color: #e6edf3; border: 1px solid #30363d;
-    border-radius: 6px; padding: 6px 9px; font-size: 12px;
-  }
-  button { cursor: pointer; }
-  button:hover { background: #30363d; }
-  button.active { background: #1f6feb; border-color: #58a6ff; color: #fff; }
-  button.primary { background: #1f6feb; border-color: #388bfd; }
-  button.primary:hover { background: #388bfd; }
-  button.danger { background: #da3633; border-color: #f85149; }
-  button.danger:hover { background: #f85149; }
-  select, input[type="number"] { width: 100%; }
-  .field { margin-top: 6px; }
-  .field label { font-size: 11px; color: #8b949e; display: block; margin-bottom: 3px; }
-  #canvas-wrap { flex: 1; position: relative; background: #0b0f14; overflow: hidden; }
-  canvas { display: block; width: 100%; height: 100%; }
-  #status-bar {
-    position: absolute; bottom: 10px; left: 10px; background: rgba(13,17,23,0.88);
-    border: 1px solid #30363d; border-radius: 6px; padding: 5px 10px; font-size: 11px; color: #8b949e;
-  }
-  #toast {
-    position: absolute; bottom: 10px; right: 10px; background: rgba(22,27,34,0.95);
-    border: 1px solid #30363d; border-radius: 6px; padding: 7px 12px; font-size: 12px;
-    opacity: 0; pointer-events: none; transition: opacity 0.2s ease; max-width: 340px;
-  }
-  #toast.show { opacity: 1; }
-  #toast.err { border-color: #f85149; color: #ff7b72; }
-  #toast.ok { border-color: #3fb950; color: #7ee787; }
-  .warn { color: #f85149; }
+  .warn { color: #ff7b72; }
   .ok-txt { color: #3fb950; }
-  .spark-card { margin-bottom: 8px; }
-  .spark-card:last-child { margin-bottom: 0; }
-  .spark-hdr { display: flex; justify-content: space-between; align-items: baseline; font-size: 11px; margin-bottom: 2px; }
-  .spark-val { font-weight: 700; font-size: 12px; }
-  .spark-delta { font-size: 10px; margin-left: 4px; }
-  .spark-meta { font-size: 10px; color: #8b949e; display: flex; justify-content: space-between; margin-bottom: 2px; }
-  .spark-svg { width: 100%; height: 38px; display: block; background: #161b22; border-radius: 4px; }
+
   .legend { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; font-size: 10px; color: #8b949e; }
   .legend-item { display: inline-flex; align-items: center; gap: 4px; }
   .swatch { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+
   .badge { display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.4px; }
   .badge-thriving { background: rgba(63,185,80,0.2); color: #3fb950; border: 1px solid #3fb950; }
   .badge-stable { background: rgba(210,153,34,0.2); color: #e3b341; border: 1px solid #d29922; }
@@ -73,122 +161,168 @@
   .diag-list { padding-left: 14px; color: #c9d1d9; line-height: 1.4; }
   .diag-list.causes li { color: #ff7b72; }
   .diag-list.suggestions li { color: #7ee787; }
+
+  .spark-card { margin-bottom: 8px; }
+  .spark-card:last-child { margin-bottom: 0; }
+  .spark-hdr { display: flex; justify-content: space-between; align-items: baseline; font-size: 11px; margin-bottom: 2px; }
+  .spark-val { font-weight: 700; font-size: 12px; }
+  .spark-delta { font-size: 10px; margin-left: 4px; }
+  .spark-meta { font-size: 10px; color: #8b949e; display: flex; justify-content: space-between; margin-bottom: 2px; }
+  .spark-svg { width: 100%; height: 36px; display: block; background: #0d1117; border-radius: 4px; }
+
+  /* Status hint & Toast */
+  #status-bar {
+    position: fixed; bottom: 14px; left: 12px; z-index: 15;
+    border-radius: 6px; padding: 5px 9px; font-size: 10px; color: #8b949e;
+  }
+  #toast {
+    position: fixed; bottom: 14px; right: 12px; z-index: 30;
+    border-radius: 8px; padding: 7px 12px; font-size: 12px;
+    opacity: 0; pointer-events: none; transition: opacity 0.2s ease; max-width: 340px;
+  }
+  #toast.show { opacity: 1; }
+  #toast.err { border-color: #f85149; color: #ff7b72; }
+  #toast.ok { border-color: #3fb950; color: #7ee787; }
 </style>
 </head>
 <body>
-  <aside id="sidebar">
-    <h1>Micropolis v3</h1>
+  <canvas id="map"></canvas>
 
-    <div class="section">
-      <h2>Tools</h2>
-      <div class="btn-row" id="modeBtns">
-        <button data-mode="inspect" class="active" onclick="setMode('inspect')">Inspect</button>
-        <button data-mode="build" onclick="setMode('build')">Build</button>
-        <button data-mode="road" onclick="setMode('road')">Road</button>
-        <button data-mode="bulldoze" onclick="setMode('bulldoze')">Bulldoze</button>
+  <!-- Top Bar -->
+  <header id="topbar" class="hud-panel">
+    <div class="tb-group">
+      <span class="brand">MICROPOLIS v3</span>
+      <div class="metric">
+        <span class="m-lbl">Funds</span>
+        <span class="m-val" id="m-funds">$0</span>
       </div>
-
-      <div id="buildPalette" style="display:none">
-        <div class="field">
-          <label>Building Kind</label>
-          <select id="buildKind" onchange="onBuildKindChange()">
-            <option value="ZoneR">ZoneR (6–24m, 1–30F)</option>
-            <option value="ZoneC">ZoneC (6–24m, 1–30F)</option>
-            <option value="ZoneI">ZoneI (6–24m, 1–30F)</option>
-            <option value="Park">Park (4–48m, 1F)</option>
-            <option value="School">School (8–20m, 1–4F)</option>
-            <option value="FireStation">FireStation (8–20m, 1–4F)</option>
-            <option value="Hospital">Hospital (8–20m, 1–4F)</option>
-            <option value="GarbageFacility">GarbageFacility (6–16m, 1F)</option>
-            <option value="PowerPlant">PowerPlant (12×12m)</option>
-            <option value="WaterPump">WaterPump (6×6m)</option>
-            <option value="WaterTower">WaterTower (4×4m)</option>
-            <option value="FireHydrant">FireHydrant (1×1m)</option>
-            <option value="HydroDam">HydroDam (4–8×8–48m)</option>
-          </select>
-        </div>
-        <div class="field">
-          <label>Floors</label>
-          <input id="buildFloors" type="number" min="1" max="30" value="3" />
-        </div>
+      <div class="metric">
+        <span class="m-lbl">Residents</span>
+        <span class="m-val" id="m-res">0</span>
       </div>
-
-      <div id="roadPalette" style="display:none">
-        <div class="field">
-          <label>Road / Bridge Kind</label>
-          <select id="roadKind" onchange="onRoadKindChange()">
-            <option value="Road">Road (width 4m)</option>
-            <option value="Avenue">Avenue (width 8m)</option>
-            <option value="Highway">Highway (width 12m)</option>
-            <option value="Bridge">Bridge (4 / 8 / 12m, max 96m)</option>
-          </select>
-        </div>
-        <div class="field" id="bridgeWidthWrap" style="display:none">
-          <label>Bridge Width</label>
-          <select id="bridgeWidth">
-            <option value="4">4m</option>
-            <option value="8">8m</option>
-            <option value="12">12m</option>
-          </select>
-        </div>
+      <div class="metric">
+        <span class="m-lbl">Emp / Work</span>
+        <span class="m-val" id="m-emp">0 / 0</span>
+      </div>
+      <div class="metric">
+        <span class="m-lbl">Happy</span>
+        <span class="m-val" id="m-hap">70</span>
+      </div>
+      <div class="metric">
+        <span class="m-lbl">Health</span>
+        <span class="m-val" id="m-health">0%</span>
+      </div>
+      <div class="metric">
+        <span class="m-lbl">Garbage</span>
+        <span class="m-val" id="m-garb">100%</span>
+      </div>
+      <div class="metric">
+        <span class="m-lbl">Tick / Weather</span>
+        <span class="m-val" id="m-time">0 · Spring 22°C</span>
       </div>
     </div>
 
-    <div class="section">
-      <h2>Simulation</h2>
-      <div class="btn-row" style="margin-bottom:8px">
-        <button onclick="sendStep(1)">Step +1</button>
-        <button onclick="sendStep(10)">Step +10</button>
-        <button id="playBtn" class="primary" onclick="togglePlay()">Play</button>
-        <button onclick="resetView()">Reset View</button>
+    <div class="tb-group">
+      <div class="rci-widget" title="R / C / I Demand (-100 to +100)">
+        <div class="rci-col">
+          <div class="rci-track"><div class="rci-zero"></div><div id="rci-r" class="rci-fill" style="background:#3fb950"></div></div>
+          <span class="rci-lbl">R</span>
+        </div>
+        <div class="rci-col">
+          <div class="rci-track"><div class="rci-zero"></div><div id="rci-c" class="rci-fill" style="background:#58a6ff"></div></div>
+          <span class="rci-lbl">C</span>
+        </div>
+        <div class="rci-col">
+          <div class="rci-track"><div class="rci-zero"></div><div id="rci-i" class="rci-fill" style="background:#d29922"></div></div>
+          <span class="rci-lbl">I</span>
+        </div>
+      </div>
+
+      <div class="tb-sep"></div>
+
+      <div class="tax-wrap" title="City Tax Rate (0%–20%)">
+        <span>Tax</span>
+        <input id="taxSlider" type="range" min="0" max="20" value="7" oninput="onTaxInput(this.value)" />
+        <span id="taxVal" class="tax-val">7%</span>
+      </div>
+
+      <div class="tb-sep"></div>
+
+      <div class="speed-btns">
+        <button id="spd-0" class="active" onclick="setSpeed(0)" title="Pause (Space)">Pause</button>
+        <button id="spd-1" onclick="setSpeed(1)" title="1x speed">1x</button>
+        <button id="spd-2" onclick="setSpeed(2)" title="2x speed">2x</button>
+        <button id="spd-5" onclick="setSpeed(5)" title="5x speed">5x</button>
+        <button onclick="sendStep(1)" title="Advance 1 tick">+1</button>
+      </div>
+
+      <div class="tb-sep"></div>
+
+      <div class="speed-btns">
+        <button onclick="resetView()">Reset</button>
         <button onclick="saveCity()">Save</button>
         <button onclick="triggerLoad()">Load</button>
         <input type="file" id="loadFileInput" accept=".json,application/json" style="display:none" onchange="handleLoadFile(this)" />
       </div>
-      <div class="field" style="margin-top:0">
-        <label>Map Overlay</label>
-        <select id="heatmapSelect" onchange="onOverlayChange()">
-          <option value="none">None</option>
-          <option value="pollution">Pollution</option>
-          <option value="land_value">Land Value</option>
-          <option value="power">Power</option>
-          <option value="water">Water</option>
-          <option value="traffic">Traffic</option>
-        </select>
-        <div id="overlayLegend" class="legend"></div>
-      </div>
+    </div>
+  </header>
+
+  <!-- Right Drawer Toggle & Panel -->
+  <button id="drawer-toggle" class="hud-panel" onclick="toggleDrawer()">Panel &lt;</button>
+  <aside id="drawer" class="hud-panel">
+    <div class="drawer-hdr">
+      <span style="font-size:12px;font-weight:700;color:#e6edf3">Inspector &amp; Overlays</span>
+      <button style="padding:3px 7px;font-size:11px" onclick="toggleDrawer()">&gt;</button>
     </div>
 
     <div class="section">
-      <h2>City HUD</h2>
-      <div class="grid" id="hud"></div>
-    </div>
-
-    <div class="section">
-      <h2>Trends</h2>
-      <div id="sparklines"></div>
+      <h2>Map Overlay</h2>
+      <select id="heatmapSelect" style="width:100%" onchange="onOverlayChange()">
+        <option value="none">None</option>
+        <option value="pollution">Pollution</option>
+        <option value="land_value">Land Value</option>
+        <option value="power">Power</option>
+        <option value="water">Water</option>
+        <option value="traffic">Traffic</option>
+      </select>
+      <div id="overlayLegend" class="legend"></div>
     </div>
 
     <div class="section" id="inspector" style="display:none">
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-        <h2 style="margin-bottom:0">Selected Building</h2>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:7px">
+        <h2 style="margin-bottom:0">Building Diagnostics</h2>
         <span id="b-status"></span>
       </div>
-      <div class="grid" id="b-info" style="margin-bottom:8px"></div>
+      <div class="grid" id="b-info" style="margin-bottom:6px"></div>
       <div id="b-diag"></div>
       <div class="btn-row" style="margin-top:8px">
-        <button id="repairBtn" style="display:none;background:#9e6a03;border-color:#d29922" onclick="repairSelected()">Repair</button>
-        <button class="primary" onclick="upgradeSelected()">Upgrade +1 Floor</button>
+        <button id="repairBtn" class="repair" style="display:none" onclick="repairSelected()">Repair</button>
+        <button class="primary" onclick="upgradeSelected()">Upgrade +1F</button>
         <button class="danger" onclick="bulldozeSelected()">Bulldoze</button>
       </div>
     </div>
+
+    <div class="section">
+      <h2>City Trends</h2>
+      <div id="sparklines"></div>
+    </div>
   </aside>
 
-  <main id="canvas-wrap">
-    <canvas id="map"></canvas>
-    <div id="status-bar">Right/middle-drag to pan · Scroll to zoom · Esc returns to Inspect</div>
-    <div id="toast"></div>
-  </main>
+  <!-- Bottom Dock -->
+  <div id="dock-wrap">
+    <div id="sub-bar" class="hud-panel"></div>
+    <nav id="dock" class="hud-panel">
+      <button class="dock-btn active" data-cat="inspect" onclick="selectCategory('inspect')"><span class="hotkey">1</span>Inspect</button>
+      <button class="dock-btn" data-cat="roads" onclick="selectCategory('roads')"><span class="hotkey">2</span>Roads</button>
+      <button class="dock-btn" data-cat="zones" onclick="selectCategory('zones')"><span class="hotkey">3</span>Zones</button>
+      <button class="dock-btn" data-cat="utilities" onclick="selectCategory('utilities')"><span class="hotkey">4</span>Utilities</button>
+      <button class="dock-btn" data-cat="services" onclick="selectCategory('services')"><span class="hotkey">5</span>Services</button>
+      <button class="dock-btn" data-cat="bulldoze" onclick="selectCategory('bulldoze')"><span class="hotkey">6</span>Bulldoze</button>
+    </nav>
+  </div>
+
+  <div id="status-bar" class="hud-panel">WASD/Arrows: pan · Scroll: zoom · Space: pause · 1–6: tools · Esc: inspect</div>
+  <div id="toast" class="hud-panel"></div>
 
 <script>
 const COLORS = {
@@ -208,24 +342,202 @@ const MAX_FLOORS = {
   ZoneR: 30, ZoneC: 30, ZoneI: 30, School: 4, FireStation: 4, Hospital: 4
 };
 
+const CATEGORIES = {
+  roads: {
+    mode: 'road',
+    tools: [
+      { kind: 'Road', hint: '4m' },
+      { kind: 'Avenue', hint: '8m' },
+      { kind: 'Highway', hint: '12m' },
+      { kind: 'Bridge', hint: '4/8/12m' }
+    ]
+  },
+  zones: {
+    mode: 'build',
+    tools: [
+      { kind: 'ZoneR', hint: '6–24m' },
+      { kind: 'ZoneC', hint: '6–24m' },
+      { kind: 'ZoneI', hint: '6–24m' }
+    ]
+  },
+  utilities: {
+    mode: 'build',
+    tools: [
+      { kind: 'PowerPlant', hint: '12×12m' },
+      { kind: 'HydroDam', hint: '4–8×8–48m' },
+      { kind: 'WaterPump', hint: '6×6m' },
+      { kind: 'WaterTower', hint: '4×4m' }
+    ]
+  },
+  services: {
+    mode: 'build',
+    tools: [
+      { kind: 'School', hint: '8–20m' },
+      { kind: 'Hospital', hint: '8–20m' },
+      { kind: 'FireStation', hint: '8–20m' },
+      { kind: 'FireHydrant', hint: '1×1m' },
+      { kind: 'GarbageFacility', hint: '6–16m' },
+      { kind: 'Park', hint: '4–48m' }
+    ]
+  }
+};
+
 let terrain = null, snapshot = null, summary = null;
 let overlayData = null, selectedDiag = null;
 let camX = 0, camY = 0, zoom = 3;
-let mode = 'inspect';
+let viewW = window.innerWidth, viewH = window.innerHeight;
+let mode = 'inspect', activeCategory = 'inspect';
+let activeBuildKind = 'ZoneR', activeRoadKind = 'Road';
+let buildFloors = 3, bridgeWidth = 4;
 let panning = false, panStartX = 0, panStartY = 0, camStartX = 0, camStartY = 0;
 let drawing = false, dragStartTile = null, hoverTile = null, ghostRect = null;
-let playing = false, playTimer = null, toastTimer = null;
 let selectedId = null;
+let speed = 0, lastActiveSpeed = 1, playTimer = null, stepInFlight = false;
+let toastTimer = null, taxDebounce = null, prevFunds = null, lastFundsDelta = 0;
 const MAX_HISTORY = 120;
 let metricHistory = [];
+const keysDown = new Set();
 
+const canvas = document.getElementById('map');
+const ctx = canvas.getContext('2d');
+
+function showToast(msg, type = 'ok') {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.className = 'hud-panel show ' + type;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.className = 'hud-panel'; }, 2600);
+}
+
+function toggleDrawer(forceOpen = null) {
+  const d = document.getElementById('drawer');
+  const btn = document.getElementById('drawer-toggle');
+  const shouldCollapse = forceOpen === null ? !d.classList.contains('collapsed') : !forceOpen;
+  d.classList.toggle('collapsed', shouldCollapse);
+  btn.style.display = shouldCollapse ? 'inline-flex' : 'none';
+}
+
+/* Bottom Dock & Sub-bar */
+function selectCategory(cat) {
+  activeCategory = cat;
+  drawing = false; dragStartTile = null; ghostRect = null;
+  document.querySelectorAll('#dock .dock-btn').forEach(b => {
+    b.classList.toggle('active', b.dataset.cat === cat);
+  });
+
+  const sub = document.getElementById('sub-bar');
+  if (cat === 'inspect') {
+    mode = 'inspect';
+    sub.classList.remove('open');
+    canvas.style.cursor = 'grab';
+  } else if (cat === 'bulldoze') {
+    mode = 'bulldoze';
+    sub.classList.remove('open');
+    canvas.style.cursor = 'crosshair';
+  } else {
+    const cfg = CATEGORIES[cat];
+    mode = cfg.mode;
+    if (mode === 'road') {
+      if (!cfg.tools.some(t => t.kind === activeRoadKind)) activeRoadKind = cfg.tools[0].kind;
+    } else {
+      if (!cfg.tools.some(t => t.kind === activeBuildKind)) activeBuildKind = cfg.tools[0].kind;
+      const maxF = MAX_FLOORS[activeBuildKind] || 1;
+      buildFloors = Math.max(1, Math.min(maxF, buildFloors));
+    }
+    renderSubBar();
+    sub.classList.add('open');
+    canvas.style.cursor = 'crosshair';
+  }
+  render();
+}
+
+function renderSubBar() {
+  const sub = document.getElementById('sub-bar');
+  const cfg = CATEGORIES[activeCategory];
+  if (!cfg) { sub.classList.remove('open'); return; }
+  const currentKind = cfg.mode === 'road' ? activeRoadKind : activeBuildKind;
+
+  let html = cfg.tools.map(t => {
+    const active = t.kind === currentKind ? 'active' : '';
+    const col = COLORS[t.kind] || '#8b949e';
+    return `<button class="tool-btn ${active}" onclick="selectSubTool('${t.kind}')">
+      <span class="tool-swatch" style="background:${col}"></span>
+      <span>${t.kind}</span>
+      <span class="tool-hint">${t.hint}</span>
+    </button>`;
+  }).join('');
+
+  if (cfg.mode === 'road' && activeRoadKind === 'Bridge') {
+    html += `<span class="sub-ctrl">Width
+      <select onchange="bridgeWidth = parseInt(this.value, 10) || 4; render()">
+        <option value="4" ${bridgeWidth === 4 ? 'selected' : ''}>4m</option>
+        <option value="8" ${bridgeWidth === 8 ? 'selected' : ''}>8m</option>
+        <option value="12" ${bridgeWidth === 12 ? 'selected' : ''}>12m</option>
+      </select>
+    </span>`;
+  } else if (cfg.mode === 'build' && (MAX_FLOORS[activeBuildKind] || 1) > 1) {
+    const maxF = MAX_FLOORS[activeBuildKind];
+    html += `<span class="sub-ctrl">Floors
+      <input type="number" min="1" max="${maxF}" value="${buildFloors}"
+        onchange="buildFloors = Math.max(1, Math.min(${maxF}, parseInt(this.value, 10) || 1)); this.value = buildFloors; render()" />
+    </span>`;
+  }
+  sub.innerHTML = html;
+}
+
+function selectSubTool(kind) {
+  if (mode === 'road') {
+    activeRoadKind = kind;
+  } else {
+    activeBuildKind = kind;
+    const maxF = MAX_FLOORS[kind] || 1;
+    buildFloors = Math.max(1, Math.min(maxF, buildFloors));
+  }
+  renderSubBar();
+  render();
+}
+
+/* Speed & Tax Controls */
+function setSpeed(s) {
+  speed = s;
+  if (s > 0) lastActiveSpeed = s;
+  [0, 1, 2, 5].forEach(v => {
+    const btn = document.getElementById('spd-' + v);
+    if (btn) btn.classList.toggle('active', v === s);
+  });
+  clearInterval(playTimer);
+  playTimer = null;
+  if (s > 0) {
+    const ms = s === 1 ? 600 : (s === 2 ? 250 : 80);
+    playTimer = setInterval(() => {
+      if (speed > 0 && !stepInFlight) sendStep(1);
+    }, ms);
+  }
+}
+
+function onTaxInput(val) {
+  const rate = Math.max(0, Math.min(20, parseInt(val, 10) || 0));
+  document.getElementById('taxVal').textContent = rate + '%';
+  clearTimeout(taxDebounce);
+  taxDebounce = setTimeout(() => {
+    postCommand({ SetTaxRate: { rate } });
+  }, 150);
+}
+
+/* Sparklines */
 function recordMetrics(s) {
   if (!s) return;
+  if (prevFunds !== null && s.tick > (metricHistory.length ? metricHistory[metricHistory.length - 1].tick : -1)) {
+    lastFundsDelta = s.funds - prevFunds;
+  }
+  prevFunds = s.funds;
+
   const pt = { tick: s.tick, residents: s.residents, funds: s.funds, happiness: s.happiness };
   if (metricHistory.length > 0) {
     const last = metricHistory[metricHistory.length - 1];
     if (s.tick < last.tick) {
       metricHistory = [pt];
+      lastFundsDelta = 0;
     } else if (s.tick === last.tick) {
       metricHistory[metricHistory.length - 1] = pt;
     } else {
@@ -239,7 +551,7 @@ function recordMetrics(s) {
 }
 
 function buildSparkSvg(vals, stroke, fill, fixedDomain, zeroLine) {
-  const W = 200, H = 40, PAD = 4;
+  const W = 200, H = 36, PAD = 4;
   if (vals.length === 0) {
     return `<svg class="spark-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none"><line x1="0" y1="${H/2}" x2="${W}" y2="${H/2}" stroke="#30363d" stroke-width="1" stroke-dasharray="3 3"/></svg>`;
   }
@@ -262,11 +574,7 @@ function buildSparkSvg(vals, stroke, fill, fixedDomain, zeroLine) {
     return `<svg class="spark-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${refLine}<line x1="0" y1="${y}" x2="${W}" y2="${y}" stroke="${stroke}" stroke-width="1.5" stroke-opacity="0.5"/><circle cx="${W - 4}" cy="${y}" r="2.5" fill="${stroke}"/></svg>`;
   }
 
-  const pts = vals.map((v, i) => {
-    const x = ((i / (vals.length - 1)) * W).toFixed(1);
-    const y = yOf(v).toFixed(1);
-    return `${x},${y}`;
-  });
+  const pts = vals.map((v, i) => `${((i / (vals.length - 1)) * W).toFixed(1)},${yOf(v).toFixed(1)}`);
   const polyPts = pts.join(' ');
   const areaPts = `0,${H} ${polyPts} ${W},${H}`;
   return `<svg class="spark-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${refLine}<polygon points="${areaPts}" fill="${fill}"/><polyline points="${polyPts}" fill="none" stroke="${stroke}" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round"/></svg>`;
@@ -280,39 +588,9 @@ function renderSparklines() {
   const prev = n > 1 ? metricHistory[n - 2] : cur;
 
   const specs = [
-    {
-      label: 'Residents',
-      vals: metricHistory.map(p => p.residents),
-      cur: cur.residents,
-      delta: cur.residents - prev.residents,
-      fmt: v => v.toLocaleString(),
-      stroke: '#38bdf8',
-      fill: 'rgba(56,189,248,0.18)',
-      fixed: null,
-      zeroLine: false
-    },
-    {
-      label: 'Funds',
-      vals: metricHistory.map(p => p.funds),
-      cur: cur.funds,
-      delta: cur.funds - prev.funds,
-      fmt: v => '$' + v.toLocaleString(),
-      stroke: cur.funds < 0 ? '#f85149' : '#3fb950',
-      fill: cur.funds < 0 ? 'rgba(248,81,73,0.18)' : 'rgba(63,185,80,0.18)',
-      fixed: null,
-      zeroLine: true
-    },
-    {
-      label: 'Happiness',
-      vals: metricHistory.map(p => p.happiness),
-      cur: cur.happiness,
-      delta: cur.happiness - prev.happiness,
-      fmt: v => v + '/100',
-      stroke: '#bc8cff',
-      fill: 'rgba(188,140,255,0.18)',
-      fixed: [0, 100],
-      zeroLine: false
-    }
+    { label: 'Residents', vals: metricHistory.map(p => p.residents), cur: cur.residents, delta: cur.residents - prev.residents, fmt: v => v.toLocaleString(), stroke: '#38bdf8', fill: 'rgba(56,189,248,0.18)', fixed: null, zeroLine: false },
+    { label: 'Funds', vals: metricHistory.map(p => p.funds), cur: cur.funds, delta: cur.funds - prev.funds, fmt: v => '$' + v.toLocaleString(), stroke: cur.funds < 0 ? '#f85149' : '#3fb950', fill: cur.funds < 0 ? 'rgba(248,81,73,0.18)' : 'rgba(63,185,80,0.18)', fixed: null, zeroLine: true },
+    { label: 'Happiness', vals: metricHistory.map(p => p.happiness), cur: cur.happiness, delta: cur.happiness - prev.happiness, fmt: v => v + '/100', stroke: '#bc8cff', fill: 'rgba(188,140,255,0.18)', fixed: [0, 100], zeroLine: false }
   ];
 
   el.innerHTML = specs.map(s => {
@@ -320,62 +598,23 @@ function renderSparklines() {
     const maxV = s.vals.length ? Math.max(...s.vals) : 0;
     const dSign = s.delta > 0 ? '+' : '';
     const dCls = s.delta > 0 ? 'ok-txt' : (s.delta < 0 ? 'warn' : '');
-    const svg = buildSparkSvg(s.vals, s.stroke, s.fill, s.fixed, s.zeroLine);
     return `<div class="spark-card">
       <div class="spark-hdr">
         <span style="color:#8b949e">${s.label}</span>
         <span><span class="spark-val">${s.fmt(s.cur)}</span><span class="spark-delta ${dCls}">(${dSign}${s.delta.toLocaleString()})</span></span>
       </div>
       <div class="spark-meta"><span>min ${s.fmt(minV)}</span><span>max ${s.fmt(maxV)}</span></div>
-      ${svg}
+      ${buildSparkSvg(s.vals, s.stroke, s.fill, s.fixed, s.zeroLine)}
     </div>`;
   }).join('');
 }
 
-const canvas = document.getElementById('map');
-const ctx = canvas.getContext('2d');
-
-function showToast(msg, type = 'ok') {
-  const el = document.getElementById('toast');
-  el.textContent = msg;
-  el.className = 'show ' + type;
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { el.className = ''; }, 2600);
-}
-
-function setMode(m) {
-  mode = m;
-  drawing = false; dragStartTile = null; ghostRect = null;
-  document.querySelectorAll('#modeBtns button').forEach(b => {
-    b.classList.toggle('active', b.dataset.mode === m);
-  });
-  document.getElementById('buildPalette').style.display = m === 'build' ? 'block' : 'none';
-  document.getElementById('roadPalette').style.display = m === 'road' ? 'block' : 'none';
-  canvas.style.cursor = m === 'inspect' ? 'grab' : 'crosshair';
-  onBuildKindChange();
-  render();
-}
-
-function onBuildKindChange() {
-  const kind = document.getElementById('buildKind').value;
-  const maxF = MAX_FLOORS[kind] || 1;
-  const inp = document.getElementById('buildFloors');
-  inp.max = maxF;
-  inp.disabled = maxF === 1;
-  if (maxF === 1) inp.value = 1;
-  else inp.value = Math.max(1, Math.min(maxF, parseInt(inp.value, 10) || 1));
-}
-
-function onRoadKindChange() {
-  const kind = document.getElementById('roadKind').value;
-  document.getElementById('bridgeWidthWrap').style.display = kind === 'Bridge' ? 'block' : 'none';
-}
-
+/* Footprint & Coordinate Helpers */
 function getRoadWidth(kind) {
   if (kind === 'Road') return 4;
   if (kind === 'Avenue') return 8;
   if (kind === 'Highway') return 12;
-  return parseInt(document.getElementById('bridgeWidth').value, 10) || 4;
+  return bridgeWidth;
 }
 
 function validateFootprint(kind, x, y, w, h, floors) {
@@ -407,19 +646,18 @@ function validateFootprint(kind, x, y, w, h, floors) {
 }
 
 function screenToTile(e) {
-  const rect = canvas.getBoundingClientRect();
   return {
-    tx: Math.floor((e.clientX - rect.left - camX) / zoom),
-    ty: Math.floor((e.clientY - rect.top - camY) / zoom)
+    tx: Math.floor((e.clientX - camX) / zoom),
+    ty: Math.floor((e.clientY - camY) / zoom)
   };
 }
 
 function computeGhost() {
   if (!hoverTile) return null;
   if (mode === 'build') {
-    const kind = document.getElementById('buildKind').value;
+    const kind = activeBuildKind;
     const maxF = MAX_FLOORS[kind] || 1;
-    const floors = Math.max(1, Math.min(maxF, parseInt(document.getElementById('buildFloors').value, 10) || 1));
+    const floors = Math.max(1, Math.min(maxF, buildFloors));
     if (FIXED_SIZES[kind]) {
       const [fw, fh] = FIXED_SIZES[kind];
       const err = validateFootprint(kind, hoverTile.tx, hoverTile.ty, fw, fh, 1);
@@ -436,7 +674,7 @@ function computeGhost() {
     return null;
   }
   if (mode === 'road') {
-    const kind = document.getElementById('roadKind').value;
+    const kind = activeRoadKind;
     const rw = getRoadWidth(kind);
     if (drawing && dragStartTile) {
       const dx = hoverTile.tx - dragStartTile.tx;
@@ -462,28 +700,44 @@ function computeGhost() {
   return null;
 }
 
+/* DPR-aware resize preserving current world center */
 function resize() {
-  canvas.width = canvas.parentElement.clientWidth;
-  canvas.height = canvas.parentElement.clientHeight;
+  const newW = window.innerWidth;
+  const newH = window.innerHeight;
+  const dpr = window.devicePixelRatio || 1;
+  if (terrain && viewW > 0 && viewH > 0) {
+    const worldCenterX = (viewW / 2 - camX) / zoom;
+    const worldCenterY = (viewH / 2 - camY) / zoom;
+    camX = newW / 2 - worldCenterX * zoom;
+    camY = newH / 2 - worldCenterY * zoom;
+  }
+  viewW = newW;
+  viewH = newH;
+  canvas.width = Math.round(newW * dpr);
+  canvas.height = Math.round(newH * dpr);
+  canvas.style.width = newW + 'px';
+  canvas.style.height = newH + 'px';
   render();
 }
 window.addEventListener('resize', resize);
 
 function resetView() {
   if (!terrain) return;
-  const pad = 24;
-  zoom = Math.min((canvas.width - pad) / terrain.width, (canvas.height - pad) / terrain.height);
-  camX = (canvas.width - terrain.width * zoom) / 2;
-  camY = (canvas.height - terrain.height * zoom) / 2;
+  const pad = 80;
+  zoom = Math.min((viewW - pad) / terrain.width, (viewH - pad) / terrain.height);
+  camX = (viewW - terrain.width * zoom) / 2;
+  camY = (viewH - terrain.height * zoom) / 2;
   render();
 }
 
+/* API Calls */
 async function init() {
+  resize();
+  toggleDrawer(true);
   terrain = await (await fetch('/api/terrain')).json();
   const data = await (await fetch('/api/snapshot')).json();
   snapshot = data.snapshot; summary = data.summary;
   recordMetrics(summary);
-  resize();
   resetView();
   updateHUD();
 }
@@ -508,7 +762,7 @@ function updateOverlayLegend(hmode) {
   if (!el) return;
   const legends = {
     none: '',
-    pollution: '<span class="legend-item"><span class="swatch" style="background:rgba(248,81,73,0.7)"></span>Pollution Intensity</span>',
+    pollution: '<span class="legend-item"><span class="swatch" style="background:rgba(248,81,73,0.7)"></span>Pollution</span>',
     land_value: '<span class="legend-item"><span class="swatch" style="background:rgba(63,185,80,0.65)"></span>Land Value</span>',
     power: '<span class="legend-item"><span class="swatch" style="background:#facc15"></span>Voltage</span><span class="legend-item"><span class="swatch" style="background:#f85149"></span>Unpowered</span>',
     water: '<span class="legend-item"><span class="swatch" style="background:#38bdf8"></span>Pressure</span><span class="legend-item"><span class="swatch" style="background:#f85149"></span>Unwatered</span>',
@@ -523,10 +777,7 @@ async function onOverlayChange() {
 }
 
 async function fetchSelectedDiagnostics() {
-  if (!selectedId) {
-    selectedDiag = null;
-    return;
-  }
+  if (!selectedId) { selectedDiag = null; return; }
   try {
     const res = await fetch('/api/building?id=' + encodeURIComponent(selectedId));
     selectedDiag = res.ok ? await res.json() : null;
@@ -536,46 +787,38 @@ async function fetchSelectedDiagnostics() {
 }
 
 async function postCommand(cmd, okMsg = null) {
-  const res = await fetch('/api/command', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(cmd)
-  });
-  const data = await res.json();
-  snapshot = data.snapshot; summary = data.summary;
-  recordMetrics(summary);
-  if (!data.ok && data.error) showToast(data.error, 'err');
-  else if (okMsg) showToast(okMsg, 'ok');
-  updateHUD();
-  await Promise.all([refreshOverlay(), fetchSelectedDiagnostics()]);
-  updateInspector();
-  render();
+  stepInFlight = true;
+  try {
+    const res = await fetch('/api/command', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(cmd)
+    });
+    const data = await res.json();
+    snapshot = data.snapshot; summary = data.summary;
+    recordMetrics(summary);
+    if (!data.ok && data.error) showToast(data.error, 'err');
+    else if (okMsg) showToast(okMsg, 'ok');
+    updateHUD();
+    await Promise.all([refreshOverlay(), fetchSelectedDiagnostics()]);
+    updateInspector();
+    render();
+  } finally {
+    stepInFlight = false;
+  }
 }
 
 function sendStep(ticks) { postCommand({ Step: { ticks } }); }
 
-function togglePlay() {
-  playing = !playing;
-  document.getElementById('playBtn').textContent = playing ? 'Pause' : 'Play';
-  if (playing) playTimer = setInterval(() => { if (playing) sendStep(1); }, 180);
-  else clearInterval(playTimer);
-}
-
 async function saveCity() {
   try {
     const res = await fetch('/api/save');
-    if (!res.ok) {
-      showToast('Failed to save city', 'err');
-      return;
-    }
+    if (!res.ok) { showToast('Failed to save city', 'err'); return; }
     const blob = await res.blob();
     const tick = summary ? summary.tick : 0;
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    a.href = url;
-    a.download = `micropolis-v3-tick-${tick}.json`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
+    a.href = url; a.download = `micropolis-v3-tick-${tick}.json`;
+    document.body.appendChild(a); a.click(); a.remove();
     URL.revokeObjectURL(url);
     showToast(`Saved micropolis-v3-tick-${tick}.json`, 'ok');
   } catch (e) {
@@ -583,32 +826,23 @@ async function saveCity() {
   }
 }
 
-function triggerLoad() {
-  document.getElementById('loadFileInput').click();
-}
+function triggerLoad() { document.getElementById('loadFileInput').click(); }
 
 async function handleLoadFile(input) {
   const file = input.files && input.files[0];
   if (!file) return;
-  if (playing) togglePlay();
+  if (speed > 0) setSpeed(0);
   try {
     const text = await file.text();
     const res = await fetch('/api/load', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: text
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: text
     });
     const data = await res.json();
-    if (!res.ok || !data.ok) {
-      showToast(data.error || 'Failed to load save file', 'err');
-      return;
-    }
+    if (!res.ok || !data.ok) { showToast(data.error || 'Failed to load save file', 'err'); return; }
     terrain = await (await fetch('/api/terrain')).json();
-    snapshot = data.snapshot;
-    summary = data.summary;
-    selectedId = null;
-    selectedDiag = null;
-    metricHistory = [];
+    snapshot = data.snapshot; summary = data.summary;
+    selectedId = null; selectedDiag = null;
+    prevFunds = null; lastFundsDelta = 0; metricHistory = [];
     recordMetrics(summary);
     updateHUD();
     await refreshOverlay();
@@ -640,29 +874,47 @@ function bulldozeSelected() {
   if (!selectedId || !snapshot) return;
   const b = snapshot.buildings.find(x => x.id === selectedId);
   if (!b) return;
-  selectedId = null;
+  selectedId = null; selectedDiag = null;
   postCommand({ Bulldoze: { x: b.x, y: b.y } }, `Bulldozed ${b.kind}`);
+}
+
+/* HUD & RCI Bars */
+function setRciBar(id, val) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  const clamped = Math.max(-100, Math.min(100, val || 0));
+  const pct = Math.abs(clamped) / 2; // 0..50% of track height
+  if (clamped >= 0) {
+    el.style.top = (50 - pct) + '%';
+    el.style.height = pct + '%';
+  } else {
+    el.style.top = '50%';
+    el.style.height = pct + '%';
+  }
 }
 
 function updateHUD() {
   if (!summary) return;
-  const items = [
-    ['Tick', summary.tick],
-    ['Funds', '$' + summary.funds.toLocaleString()],
-    ['Residents', summary.residents.toLocaleString()],
-    ['Jobs', summary.jobs.toLocaleString()],
-    ['Unemp.', summary.unemployment_rate + '%'],
-    ['Happiness', summary.happiness + '/100'],
-    ['Health', summary.health_coverage + '%'],
-    ['Garbage', summary.garbage_coverage + '%'],
-    ['R/C/I Dem', `${summary.r_demand}/${summary.c_demand}/${summary.i_demand}`],
-    ['Congestion', summary.avg_congestion],
-    ['Season', `${summary.season} ${summary.temperature}°C`],
-    ['Buildings', summary.building_count]
-  ];
-  document.getElementById('hud').innerHTML = items.map(
-    ([k, v]) => `<div class="stat"><span>${k}</span><span>${v}</span></div>`
-  ).join('');
+  const dHtml = lastFundsDelta !== 0
+    ? `<span class="delta-badge ${lastFundsDelta > 0 ? 'delta-pos' : 'delta-neg'}">${lastFundsDelta > 0 ? '+' : ''}${lastFundsDelta.toLocaleString()}</span>`
+    : '';
+  document.getElementById('m-funds').innerHTML = '$' + summary.funds.toLocaleString() + dHtml;
+  document.getElementById('m-res').textContent = summary.residents.toLocaleString();
+  document.getElementById('m-emp').textContent = `${summary.employed.toLocaleString()} / ${summary.workforce.toLocaleString()}`;
+  document.getElementById('m-hap').textContent = summary.happiness + '/100';
+  document.getElementById('m-health').textContent = summary.health_coverage + '%';
+  document.getElementById('m-garb').textContent = summary.garbage_coverage + '%';
+  document.getElementById('m-time').textContent = `${summary.tick} · ${summary.season} ${summary.temperature}°C`;
+
+  setRciBar('rci-r', summary.r_demand);
+  setRciBar('rci-c', summary.c_demand);
+  setRciBar('rci-i', summary.i_demand);
+
+  const slider = document.getElementById('taxSlider');
+  if (document.activeElement !== slider) {
+    slider.value = summary.tax_rate;
+    document.getElementById('taxVal').textContent = summary.tax_rate + '%';
+  }
 }
 
 function updateInspector() {
@@ -687,11 +939,7 @@ function updateInspector() {
     ['Power', b.powered ? '<span class="ok-txt">ON</span>' : '<span class="warn">OFF</span>'],
     ['Water', b.watered ? '<span class="ok-txt">ON</span>' : '<span class="warn">OFF</span>']
   ];
-  if (b.damage > 0) {
-    rows.push(['Damage', `<span class="warn">${b.damage}%</span>`]);
-  }
-  const repairBtn = document.getElementById('repairBtn');
-  if (repairBtn) repairBtn.style.display = b.damage > 0 ? 'inline-block' : 'none';
+  if (b.damage > 0) rows.push(['Damage', `<span class="warn">${b.damage}%</span>`]);
   if (diag) {
     rows.push(['Pollution', diag.local_pollution]);
     rows.push(['Land Value', diag.local_land_value]);
@@ -703,6 +951,9 @@ function updateInspector() {
   document.getElementById('b-info').innerHTML = rows.map(
     ([k, v]) => `<div class="stat"><span>${k}</span><span>${v}</span></div>`
   ).join('');
+
+  const repairBtn = document.getElementById('repairBtn');
+  if (repairBtn) repairBtn.style.display = b.damage > 0 ? 'inline-flex' : 'none';
 
   const diagEl = document.getElementById('b-diag');
   if (diag && (diag.causes.length > 0 || diag.suggestions.length > 0)) {
@@ -719,8 +970,11 @@ function updateInspector() {
   }
 }
 
+/* Canvas Render */
 function render() {
-  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  const dpr = window.devicePixelRatio || 1;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, viewW, viewH);
   if (!terrain || !snapshot) return;
 
   ctx.save();
@@ -744,7 +998,7 @@ function render() {
     ctx.fillRect(x0, y, x1 - x0, 1);
   }
 
-  // 3. Optional CoarseGrid heatmap (Pollution, Land Value, Power, Water)
+  // 3. CoarseGrid / Utility Overlays
   const hmode = document.getElementById('heatmapSelect').value;
   if (hmode === 'pollution' || hmode === 'land_value') {
     const cl = snapshot.coarse_layers;
@@ -767,11 +1021,9 @@ function render() {
       for (let cx = 0; cx < overlayData.coarse_w; cx++) {
         const v = overlayData.values[cy * overlayData.coarse_w + cx];
         if (v > 0) {
-          if (hmode === 'power') {
-            ctx.fillStyle = `rgba(250, 204, 21, ${Math.min(0.65, (v / 100) * 0.65)})`;
-          } else {
-            ctx.fillStyle = `rgba(56, 189, 248, ${Math.min(0.65, (v / 100) * 0.65)})`;
-          }
+          ctx.fillStyle = hmode === 'power'
+            ? `rgba(250, 204, 21, ${Math.min(0.65, (v / 100) * 0.65)})`
+            : `rgba(56, 189, 248, ${Math.min(0.65, (v / 100) * 0.65)})`;
           ctx.fillRect(cx * ocs, cy * ocs, ocs, ocs);
         }
       }
@@ -795,8 +1047,8 @@ function render() {
     ctx.fillStyle = COLORS[b.kind] || '#c9d1d9';
     ctx.fillRect(b.x, b.y, b.w, b.h);
 
-    const needsUtil = ['ZoneR','ZoneC','ZoneI','School','FireStation'].includes(b.kind);
-    if (hmode === 'power' && (needsUtil || b.kind === 'WaterPump' || b.kind === 'WaterTower') && !b.powered) {
+    const needsUtil = ['ZoneR','ZoneC','ZoneI','School','FireStation','Hospital'].includes(b.kind);
+    if (hmode === 'power' && (needsUtil || b.kind === 'WaterPump' || b.kind === 'WaterTower' || b.kind === 'GarbageFacility') && !b.powered) {
       ctx.fillStyle = 'rgba(248, 81, 73, 0.55)';
       ctx.fillRect(b.x, b.y, b.w, b.h);
       ctx.strokeStyle = '#ff7b72';
@@ -811,6 +1063,11 @@ function render() {
     } else if (needsUtil && (!b.powered || !b.watered)) {
       ctx.strokeStyle = '#f85149';
       ctx.lineWidth = Math.max(0.4, 1 / zoom);
+      ctx.strokeRect(b.x, b.y, b.w, b.h);
+    }
+    if (b.damage > 0) {
+      ctx.strokeStyle = '#d29922';
+      ctx.lineWidth = Math.max(0.5, 1.5 / zoom);
       ctx.strokeRect(b.x, b.y, b.w, b.h);
     }
     if (hoveredBuilding && b.id === hoveredBuilding.id) {
@@ -834,7 +1091,7 @@ function render() {
     }
   }
 
-  // 4b. Sparse Traffic Overlay on active road tiles
+  // 4b. Sparse Traffic Overlay
   if (hmode === 'traffic' && overlayData && overlayData.layer === 'traffic') {
     for (const [tx, ty, cong] of overlayData.tiles) {
       ctx.fillStyle = cong >= 120 ? '#f85149' : (cong >= 60 ? '#d29922' : '#3fb950');
@@ -842,7 +1099,7 @@ function render() {
     }
   }
 
-  // 5. Ghost Preview for Build / Road
+  // 5. Ghost Preview
   ghostRect = computeGhost();
   if (ghostRect) {
     const valid = !ghostRect.err;
@@ -863,6 +1120,7 @@ function render() {
   ctx.restore();
 }
 
+/* Mouse Interactions */
 canvas.addEventListener('contextmenu', e => e.preventDefault());
 
 canvas.addEventListener('mousedown', e => {
@@ -882,8 +1140,7 @@ canvas.addEventListener('mousedown', e => {
     return;
   }
   if (mode === 'build') {
-    const kind = document.getElementById('buildKind').value;
-    if (FIXED_SIZES[kind]) {
+    if (FIXED_SIZES[activeBuildKind]) {
       const g = computeGhost();
       if (g && !g.err) {
         postCommand({ Build: { x: g.x, y: g.y, w: g.w, h: g.h, floors: 1, kind: g.kind } }, `Built ${g.kind}`);
@@ -919,6 +1176,7 @@ window.addEventListener('mouseup', e => {
         const hit = snapshot.buildings.find(b => t.tx >= b.x && t.tx < b.x + b.w && t.ty >= b.y && t.ty < b.y + b.h);
         selectedId = hit ? hit.id : null;
         selectedDiag = null;
+        if (selectedId) toggleDrawer(true);
         updateInspector();
         render();
         if (selectedId) {
@@ -946,8 +1204,7 @@ window.addEventListener('mouseup', e => {
 
 canvas.addEventListener('wheel', e => {
   e.preventDefault();
-  const rect = canvas.getBoundingClientRect();
-  const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+  const mx = e.clientX, my = e.clientY;
   const factor = e.deltaY < 0 ? 1.15 : 0.87;
   const nextZoom = Math.max(0.4, Math.min(25, zoom * factor));
   camX = mx - (mx - camX) * (nextZoom / zoom);
@@ -956,9 +1213,63 @@ canvas.addEventListener('wheel', e => {
   render();
 }, { passive: false });
 
+/* Keyboard Shortcuts & Smooth WASD/Arrow Panning */
+function isInputFocused() {
+  const tag = document.activeElement && document.activeElement.tagName;
+  return tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA';
+}
+
 window.addEventListener('keydown', e => {
-  if (e.key === 'Escape') setMode('inspect');
+  if (isInputFocused()) return;
+  const k = e.key.toLowerCase();
+  if (['w', 'a', 's', 'd', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(k)) {
+    keysDown.add(k);
+    e.preventDefault();
+    return;
+  }
+  if (e.code === 'Space') {
+    e.preventDefault();
+    setSpeed(speed > 0 ? 0 : lastActiveSpeed);
+    return;
+  }
+  if (e.key === 'Escape') {
+    selectedId = null; selectedDiag = null;
+    updateInspector();
+    selectCategory('inspect');
+    return;
+  }
+  const map = { '1': 'inspect', '2': 'roads', '3': 'zones', '4': 'utilities', '5': 'services', '6': 'bulldoze' };
+  if (map[e.key]) selectCategory(map[e.key]);
 });
+
+window.addEventListener('keyup', e => {
+  keysDown.delete(e.key.toLowerCase());
+});
+
+window.addEventListener('blur', () => keysDown.clear());
+
+let lastFrameTs = 0;
+function panLoop(ts) {
+  const dt = lastFrameTs ? Math.min(0.05, (ts - lastFrameTs) / 1000) : 0.016;
+  lastFrameTs = ts;
+  if (keysDown.size > 0 && !isInputFocused()) {
+    let dx = 0, dy = 0;
+    if (keysDown.has('a') || keysDown.has('arrowleft')) dx += 1;
+    if (keysDown.has('d') || keysDown.has('arrowright')) dx -= 1;
+    if (keysDown.has('w') || keysDown.has('arrowup')) dy += 1;
+    if (keysDown.has('s') || keysDown.has('arrowdown')) dy -= 1;
+    if (dx !== 0 || dy !== 0) {
+      // Scale inversely with zoom in world space => steady screen-space pan feel
+      const pxPerSec = 520;
+      const len = Math.hypot(dx, dy);
+      camX += (dx / len) * pxPerSec * dt;
+      camY += (dy / len) * pxPerSec * dt;
+      render();
+    }
+  }
+  requestAnimationFrame(panLoop);
+}
+requestAnimationFrame(panLoop);
 
 init();
 </script>
