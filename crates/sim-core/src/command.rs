@@ -38,6 +38,19 @@ pub enum Command {
     },
 }
 
+fn affects_road_topology(kind: TileKind) -> bool {
+    matches!(
+        kind,
+        TileKind::Road
+            | TileKind::Avenue
+            | TileKind::Highway
+            | TileKind::Bridge
+            | TileKind::ZoneR
+            | TileKind::ZoneC
+            | TileKind::ZoneI
+    )
+}
+
 impl World {
     pub fn apply_command(&mut self, cmd: Command) -> Result<(), String> {
         match cmd {
@@ -135,6 +148,9 @@ impl World {
                         }
                     }
                 }
+                if affects_road_topology(kind) {
+                    self.road_version = self.road_version.wrapping_add(1);
+                }
                 Ok(())
             }
             Command::UpgradeFloors {
@@ -191,6 +207,9 @@ impl World {
                                     }
                                 };
                             }
+                        }
+                        if affects_road_topology(b.kind) {
+                            self.road_version = self.road_version.wrapping_add(1);
                         }
                         return Ok(());
                     }

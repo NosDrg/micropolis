@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::building::Building;
 use crate::tile::Tile;
-use crate::traffic::Commuter;
+use crate::traffic::{CachedRoute, Commuter};
 use crate::weather::Season;
 
 pub const MAX_DEBT: i64 = 10_000;
@@ -65,7 +65,10 @@ pub(crate) struct ScratchBuffers {
     pub astar_seen: Vec<u32>,
     pub astar_g: Vec<u32>,
     pub astar_came_from: Vec<Option<(usize, usize)>>,
-    pub astar_is_goal: Vec<u32>,
+    pub route_cache: BTreeMap<u32, CachedRoute>,
+    pub dirty_traffic_tiles: Vec<usize>,
+    pub traffic_dirty_stamp: u32,
+    pub traffic_dirty_seen: Vec<u32>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -78,6 +81,7 @@ pub struct World {
     pub active_fire_chunks: Vec<bool>,
     pub buildings: Vec<Building>,
     pub(crate) next_building_id: u32,
+    pub road_version: u64,
     pub tick: u64,
     pub funds: i64,
     pub rng: ChaCha8Rng,
@@ -115,6 +119,7 @@ impl World {
             active_fire_chunks: vec![false; cn],
             buildings: Vec::new(),
             next_building_id: 1,
+            road_version: 0,
             tick: 0,
             funds: 0,
             rng: ChaCha8Rng::seed_from_u64(seed),

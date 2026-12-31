@@ -565,4 +565,211 @@ mod tests {
         w1024.step(1);
         assert_eq!(w1024.tick, 1);
     }
+
+    #[test]
+    fn traffic_route_cache_hit_and_invalidation() {
+        let mut w = World::new(64, 32, 201);
+        // ZoneR at (4, 8, 6x6, f=2) -> Road (4, 14, 32x4) -> ZoneI at (30, 8, 6x6, f=2)
+        w.apply_command(Command::Build {
+            x: 4,
+            y: 8,
+            w: 6,
+            h: 6,
+            floors: 2,
+            kind: TileKind::ZoneR,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 30,
+            y: 8,
+            w: 6,
+            h: 6,
+            floors: 2,
+            kind: TileKind::ZoneI,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 4,
+            y: 14,
+            w: 32,
+            h: 4,
+            floors: 1,
+            kind: TileKind::Road,
+        })
+        .unwrap();
+
+        w.step(5);
+        assert_eq!(w.commuters.len(), 1);
+        let first_path = w.commuters[0].path.clone();
+        let first_traffic = w.get_tile(15, 14).unwrap().traffic;
+        assert!(first_traffic > 0);
+        let v0 = w.road_version;
+
+        // Consecutive traffic tick reuses cached route with identical traffic/congestion
+        w.step(5);
+        assert_eq!(w.commuters[0].path, first_path);
+        assert_eq!(w.get_tile(15, 14).unwrap().traffic, first_traffic);
+
+        // Building a new road increments road_version
+        w.apply_command(Command::Build {
+            x: 4,
+            y: 20,
+            w: 12,
+            h: 4,
+            floors: 1,
+            kind: TileKind::Road,
+        })
+        .unwrap();
+        assert!(w.road_version > v0);
+
+        // Flooding all 4 lanes of the road at x=15 invalidates the cached route
+        for y in 14..18 {
+            let idx = w.index(15, y).unwrap();
+            w.tiles[idx].water_depth = 20;
+        }
+        w.tick = 15;
+        traffic::update_traffic(&mut w);
+        assert!(w.commuters.is_empty(), "flooded road should invalidate cached route");
+    }
+
+    #[test]
+    fn highway_lower_congestion_and_astar_preference() {
+        // 1) Under identical trip_volume, Highway has strictly lower congestion than Road
+        let mut w_road = World::new(64, 32, 202);
+        let mut w_hwy = World::new(64, 32, 202);
+        for (w, kind, rw) in [
+            (&mut w_road, TileKind::Road, 4u16),
+            (&mut w_hwy, TileKind::Highway, 12u16),
+        ] {
+            w.apply_command(Command::Build {
+                x: 4,
+                y: 0,
+                w: 8,
+                h: 8,
+                floors: 5,
+                kind: TileKind::ZoneR,
+            })
+            .unwrap();
+            w.apply_command(Command::Build {
+                x: 32,
+                y: 0,
+                w: 8,
+                h: 8,
+                floors: 2,
+                kind: TileKind::ZoneI,
+            })
+            .unwrap();
+            w.apply_command(Command::Build {
+                x: 4,
+                y: 8,
+                w: 36,
+                h: rw,
+                floors: 1,
+                kind,
+            })
+            .unwrap();
+            w.step(5);
+        }
+        let cong_road = w_road.get_tile(20, 8).unwrap().congestion;
+        let cong_hwy = w_hwy.get_tile(20, 8).unwrap().congestion;
+        assert!(
+            cong_hwy < cong_road,
+            "expected highway congestion ({cong_hwy}) < road congestion ({cong_road})"
+        );
+
+        // 2) A* prefers parallel Highway over Road between same endpoints
+        let mut w_par = World::new(64, 32, 203);
+        w_par
+            .apply_command(Command::Build {
+                x: 4,
+                y: 0,
+                w: 6,
+                h: 6,
+                floors: 3,
+                kind: TileKind::ZoneR,
+            })
+            .unwrap();
+        w_par
+            .apply_command(Command::Build {
+                x: 40,
+                y: 0,
+                w: 6,
+                h: 6,
+                floors: 2,
+                kind: TileKind::ZoneI,
+            })
+            .unwrap();
+        // Top parallel Road at y=6..10
+        w_par
+            .apply_command(Command::Build {
+                x: 4,
+                y: 6,
+                w: 42,
+                h: 4,
+                floors: 1,
+                kind: TileKind::Road,
+            })
+            .unwrap();
+        // Bottom parallel Highway at y=10..22
+        w_par
+            .apply_command(Command::Build {
+                x: 4,
+                y: 10,
+                w: 42,
+                h: 12,
+                floors: 1,
+                kind: TileKind::Highway,
+            })
+            .unwrap();
+        w_par.step(5);
+        assert!(
+            w_par.commuters[0].path.iter().any(|&(_, y)| y >= 10),
+            "A* should route onto the lower-cost parallel Highway"
+        );
+    }
+
+    #[test]
+    fn traffic_determinism_across_save_load() {
+        let mut orig = World::new(64, 32, 204);
+        orig.apply_command(Command::Build {
+            x: 4,
+            y: 4,
+            w: 8,
+            h: 8,
+            floors: 4,
+            kind: TileKind::ZoneR,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 32,
+            y: 4,
+            w: 8,
+            h: 8,
+            floors: 2,
+            kind: TileKind::ZoneC,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 4,
+            y: 12,
+            w: 36,
+            h: 4,
+            floors: 1,
+            kind: TileKind::Road,
+        })
+        .unwrap();
+        orig.step(10);
+
+        let saved = orig.to_json().unwrap();
+        let mut reloaded = World::from_json(&saved).unwrap();
+
+        orig.step(15);
+        reloaded.step(15);
+        assert_eq!(orig.avg_congestion, reloaded.avg_congestion);
+        assert_eq!(orig.commuters, reloaded.commuters);
+        for (a, b) in orig.tiles.iter().zip(reloaded.tiles.iter()) {
+            assert_eq!(a.traffic, b.traffic);
+            assert_eq!(a.congestion, b.congestion);
+        }
+    }
 }
