@@ -104,6 +104,10 @@ pub(crate) struct ScratchBuffers {
     pub water_seen: Vec<u32>,
     pub dirty_water_tiles: Vec<usize>,
     pub water_dirty_initialized: bool,
+    pub cached_water_valid: bool,
+    pub cached_water_version: u64,
+    pub cached_water_source_sig: u64,
+    pub water_buckets: Vec<Vec<(usize, usize)>>,
     pub active_pumps: Vec<usize>,
     pub coarse_emit: Vec<u32>,
     pub coarse_water_dist: Vec<u8>,
@@ -133,6 +137,8 @@ pub struct World {
     pub road_version: u64,
     #[serde(default)]
     pub power_version: u64,
+    #[serde(default)]
+    pub water_version: u64,
     pub tick: u64,
     pub funds: i64,
     pub rng: ChaCha8Rng,
@@ -172,6 +178,7 @@ impl World {
             next_building_id: 1,
             road_version: 0,
             power_version: 0,
+            water_version: 0,
             tick: 0,
             funds: 0,
             rng: ChaCha8Rng::seed_from_u64(seed),
@@ -252,6 +259,7 @@ impl World {
             .ok_or_else(|| format!("out of bounds: ({x}, {y})"))?;
         self.tiles[i] = tile;
         self.power_version = self.power_version.wrapping_add(1);
+        self.water_version = self.water_version.wrapping_add(1);
         if tile.water_depth > 0 || tile.soil_moisture > 0 {
             self.mark_hydro_chunk_active(x, y);
         }
@@ -274,6 +282,7 @@ impl World {
             .index(x, y)
             .ok_or_else(|| format!("out of bounds: ({x}, {y})"))?;
         self.tiles[i].elevation = elev;
+        self.water_version = self.water_version.wrapping_add(1);
         Ok(())
     }
 

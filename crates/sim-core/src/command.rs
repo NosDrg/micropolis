@@ -152,6 +152,7 @@ impl World {
                     self.road_version = self.road_version.wrapping_add(1);
                 }
                 self.power_version = self.power_version.wrapping_add(1);
+                self.water_version = self.water_version.wrapping_add(1);
                 Ok(())
             }
             Command::UpgradeFloors {
@@ -181,6 +182,7 @@ impl World {
                 self.funds -= cost;
                 self.buildings[idx].floors = target_floors;
                 self.power_version = self.power_version.wrapping_add(1);
+                self.water_version = self.water_version.wrapping_add(1);
                 Ok(())
             }
             Command::Bulldoze { x, y } => {
@@ -214,6 +216,7 @@ impl World {
                             self.road_version = self.road_version.wrapping_add(1);
                         }
                         self.power_version = self.power_version.wrapping_add(1);
+                        self.water_version = self.water_version.wrapping_add(1);
                         return Ok(());
                     }
                 }

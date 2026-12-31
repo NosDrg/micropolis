@@ -1173,4 +1173,159 @@ mod tests {
             assert_eq!(a.powered, b.powered);
         }
     }
+
+    #[test]
+    fn water_cache_invalidation_on_topology_and_power_loss() {
+        let mut w = World::new(48, 32, 606);
+        w.funds = 1_000_000;
+        for x in 0..48 {
+            w.set_tile(
+                x,
+                0,
+                Tile {
+                    kind: TileKind::Water,
+                    ..Tile::default()
+                },
+            )
+            .unwrap();
+        }
+        w.apply_command(Command::Build {
+            x: 0,
+            y: 1,
+            w: 6,
+            h: 6,
+            floors: 1,
+            kind: TileKind::WaterPump,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 6,
+            y: 1,
+            w: 12,
+            h: 12,
+            floors: 1,
+            kind: TileKind::PowerPlant,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 0,
+            y: 7,
+            w: 4,
+            h: 6,
+            floors: 1,
+            kind: TileKind::Road,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 0,
+            y: 13,
+            w: 24,
+            h: 4,
+            floors: 1,
+            kind: TileKind::Road,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 18,
+            y: 7,
+            w: 6,
+            h: 6,
+            floors: 2,
+            kind: TileKind::ZoneR,
+        })
+        .unwrap();
+
+        w.step(2);
+        assert!(w.get_tile(18, 7).unwrap().watered);
+        assert!(w.get_tile(18, 7).unwrap().water_pressure > 0);
+
+        // 1) Topology change: add a second ZoneR touching the road -> water cache invalidates
+        let wv_before = w.water_version;
+        w.apply_command(Command::Build {
+            x: 18,
+            y: 17,
+            w: 6,
+            h: 6,
+            floors: 2,
+            kind: TileKind::ZoneR,
+        })
+        .unwrap();
+        assert_ne!(w.water_version, wv_before);
+        w.step(1);
+        assert!(w.get_tile(18, 17).unwrap().watered);
+        assert!(w.get_tile(18, 17).unwrap().water_pressure > 0);
+
+        // 2) Power loss to WaterPump -> water cache invalidates via source signature and clears pressure
+        w.apply_command(Command::Bulldoze { x: 6, y: 1 }).unwrap();
+        w.step(1);
+        assert!(!w.get_tile(18, 7).unwrap().watered);
+        assert_eq!(w.get_tile(18, 7).unwrap().water_pressure, 0);
+        assert!(!w.get_tile(18, 17).unwrap().watered);
+        assert_eq!(w.get_tile(18, 17).unwrap().water_pressure, 0);
+    }
+
+    #[test]
+    fn water_cache_save_load_30_tick_determinism() {
+        let mut orig = World::with_terrain(64, 64, 607);
+        orig.funds = 1_000_000;
+        orig.set_dynamic_weather(true);
+        // Place a WaterPump adjacent to river
+        let mut pump_pos = None;
+        'find: for y in 4..56 {
+            for x in 4..56 {
+                if orig.get_tile(x, y).unwrap().kind == TileKind::Empty
+                    && orig.get_tile(x, y + 6).unwrap().kind == TileKind::Water
+                    && orig
+                        .apply_command(Command::Build {
+                            x,
+                            y,
+                            w: 6,
+                            h: 6,
+                            floors: 1,
+                            kind: TileKind::WaterPump,
+                        })
+                        .is_ok()
+                {
+                    pump_pos = Some((x, y));
+                    break 'find;
+                }
+            }
+        }
+        if let Some((px, py)) = pump_pos {
+            let _ = orig.apply_command(Command::Build {
+                x: px + 6,
+                y: py,
+                w: 12,
+                h: 12,
+                floors: 1,
+                kind: TileKind::PowerPlant,
+            });
+            let _ = orig.apply_command(Command::Build {
+                x: px,
+                y: py.saturating_sub(6),
+                w: 6,
+                h: 6,
+                floors: 2,
+                kind: TileKind::ZoneR,
+            });
+        }
+
+        orig.step(10);
+        let saved = orig.to_json().unwrap();
+        let mut reloaded = World::from_json(&saved).unwrap();
+
+        orig.step(30);
+        reloaded.step(30);
+
+        assert_eq!(orig.funds, reloaded.funds);
+        assert_eq!(orig.residents, reloaded.residents);
+        for (a, b) in orig.tiles.iter().zip(reloaded.tiles.iter()) {
+            assert_eq!(a.water_pressure, b.water_pressure);
+            assert_eq!(a.watered, b.watered);
+        }
+        for (a, b) in orig.buildings.iter().zip(reloaded.buildings.iter()) {
+            assert_eq!(a.water_storage, b.water_storage);
+            assert_eq!(a.watered, b.watered);
+        }
+    }
 }

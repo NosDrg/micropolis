@@ -1,6 +1,3 @@
-use std::cmp::Ordering;
-use std::collections::BinaryHeap;
-
 use crate::building::Building;
 use crate::tile::TileKind;
 use crate::world::World;
@@ -448,29 +445,44 @@ pub fn update_power(world: &mut World) {
     world.scratch.cached_total_demand = total_demand;
 }
 
-#[derive(Copy, Clone, Eq, PartialEq)]
-struct PressureNode {
-    pressure: u8,
-    tile_idx: usize,
-    pump_slot: usize,
-}
-
-impl Ord for PressureNode {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.pressure
-            .cmp(&other.pressure)
-            .then_with(|| other.tile_idx.cmp(&self.tile_idx))
-            .then_with(|| other.pump_slot.cmp(&self.pump_slot))
-    }
-}
-
-impl PartialOrd for PressureNode {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
 pub fn update_water(world: &mut World) {
+    let (w, h) = (world.width, world.height);
+    let n = w * h;
+    let mut active_pumps = std::mem::take(&mut world.scratch.active_pumps);
+    active_pumps.clear();
+    let mut current_source_sig: u64 = 0xcbf29ce484222325;
+
+    for (bidx, b) in world.buildings.iter().enumerate() {
+        if b.kind == TileKind::WaterPump && b.powered {
+            let mut adj_water = false;
+            'water: for dy in 0..(b.h as usize) {
+                for dx in 0..(b.w as usize) {
+                    let x = b.x + dx;
+                    let y = b.y + dy;
+                    if neighbors(w, h, x, y)
+                        .any(|(nx, ny)| world.tiles[ny * w + nx].kind == TileKind::Water)
+                    {
+                        adj_water = true;
+                        break 'water;
+                    }
+                }
+            }
+            if adj_water {
+                active_pumps.push(bidx);
+                current_source_sig =
+                    (current_source_sig ^ (b.id as u64)).wrapping_mul(0x100000001b3);
+            }
+        }
+    }
+
+    if world.scratch.cached_water_valid
+        && world.scratch.cached_water_version == world.water_version
+        && world.scratch.cached_water_source_sig == current_source_sig
+    {
+        world.scratch.active_pumps = active_pumps;
+        return;
+    }
+
     if !world.scratch.water_dirty_initialized {
         for tile in &mut world.tiles {
             tile.watered = false;
@@ -490,34 +502,11 @@ pub fn update_water(world: &mut World) {
         b.watered = false;
     }
 
-    let (w, h) = (world.width, world.height);
-    let n = w * h;
-    let mut active_pumps = std::mem::take(&mut world.scratch.active_pumps);
-    active_pumps.clear();
-
-    for (bidx, b) in world.buildings.iter().enumerate() {
-        if b.kind == TileKind::WaterPump && b.powered {
-            let mut adj_water = false;
-            'water: for dy in 0..(b.h as usize) {
-                for dx in 0..(b.w as usize) {
-                    let x = b.x + dx;
-                    let y = b.y + dy;
-                    if neighbors(w, h, x, y)
-                        .any(|(nx, ny)| world.tiles[ny * w + nx].kind == TileKind::Water)
-                    {
-                        adj_water = true;
-                        break 'water;
-                    }
-                }
-            }
-            if adj_water {
-                active_pumps.push(bidx);
-            }
-        }
-    }
-
     if active_pumps.is_empty() {
         world.scratch.active_pumps = active_pumps;
+        world.scratch.cached_water_valid = true;
+        world.scratch.cached_water_version = world.water_version;
+        world.scratch.cached_water_source_sig = current_source_sig;
         return;
     }
 
@@ -533,69 +522,70 @@ pub fn update_water(world: &mut World) {
     let stamp = world.scratch.water_stamp;
     let mut dirty_water_tiles = std::mem::take(&mut world.scratch.dirty_water_tiles);
 
+    let mut water_buckets = std::mem::take(&mut world.scratch.water_buckets);
+    if water_buckets.len() != 101 {
+        water_buckets.resize_with(101, Vec::new);
+    }
+    for b in water_buckets.iter_mut().skip(12) {
+        b.clear();
+    }
+
     let mut served = vec![0usize; active_pumps.len()];
-    let mut open = BinaryHeap::new();
 
     for (slot, &bidx) in active_pumps.iter().enumerate() {
         let b = &world.buildings[bidx];
         for dy in 0..(b.h as usize) {
             for dx in 0..(b.w as usize) {
                 let p_idx = (b.y + dy) * w + (b.x + dx);
-                open.push(PressureNode {
-                    pressure: PUMP_PRESSURE,
-                    tile_idx: p_idx,
-                    pump_slot: slot,
-                });
+                water_buckets[PUMP_PRESSURE as usize].push((p_idx, slot));
             }
         }
     }
 
-    while let Some(PressureNode {
-        pressure,
-        tile_idx,
-        pump_slot,
-    }) = open.pop()
-    {
-        if water_seen[tile_idx] == stamp || served[pump_slot] >= PUMP_CAPACITY {
-            continue;
-        }
-        water_seen[tile_idx] = stamp;
-        dirty_water_tiles.push(tile_idx);
-        served[pump_slot] += 1;
-        world.tiles[tile_idx].water_pressure = pressure;
-        world.tiles[tile_idx].watered = pressure >= MIN_PRESSURE;
-
-        if served[pump_slot] >= PUMP_CAPACITY {
-            continue;
-        }
-
-        let u_elev = world.tiles[tile_idx].elevation;
-        let u_bid = world.tiles[tile_idx].building_id;
-        let (x, y) = (tile_idx % w, tile_idx / w);
-        for (nx, ny) in neighbors(w, h, x, y) {
-            let ni = ny * w + nx;
-            if water_seen[ni] == stamp || !is_water_conductive(world.tiles[ni].kind) {
+    for p in (12..=PUMP_PRESSURE as usize).rev() {
+        let mut cur = 0usize;
+        while cur < water_buckets[p].len() {
+            let (tile_idx, pump_slot) = water_buckets[p][cur];
+            cur += 1;
+            if water_seen[tile_idx] == stamp || served[pump_slot] >= PUMP_CAPACITY {
                 continue;
             }
-            let drop = if u_bid.is_some() && u_bid == world.tiles[ni].building_id {
-                0
-            } else {
-                let v_elev = world.tiles[ni].elevation;
-                if v_elev > u_elev {
-                    FRICTION_FLAT.saturating_add((v_elev - u_elev).saturating_mul(UPHILL_PENALTY))
-                } else if v_elev == u_elev {
-                    FRICTION_FLAT
-                } else {
-                    FRICTION_DOWN
+            water_seen[tile_idx] = stamp;
+            dirty_water_tiles.push(tile_idx);
+            served[pump_slot] += 1;
+            let pressure = p as u8;
+            world.tiles[tile_idx].water_pressure = pressure;
+            world.tiles[tile_idx].watered = pressure >= MIN_PRESSURE;
+
+            if served[pump_slot] >= PUMP_CAPACITY {
+                continue;
+            }
+
+            let u_elev = world.tiles[tile_idx].elevation;
+            let u_bid = world.tiles[tile_idx].building_id;
+            let (x, y) = (tile_idx % w, tile_idx / w);
+            for (nx, ny) in neighbors(w, h, x, y) {
+                let ni = ny * w + nx;
+                if water_seen[ni] == stamp || !is_water_conductive(world.tiles[ni].kind) {
+                    continue;
                 }
-            };
-            let next_p = pressure.saturating_sub(drop);
-            if next_p >= 12 {
-                open.push(PressureNode {
-                    pressure: next_p,
-                    tile_idx: ni,
-                    pump_slot,
-                });
+                let drop = if u_bid.is_some() && u_bid == world.tiles[ni].building_id {
+                    0
+                } else {
+                    let v_elev = world.tiles[ni].elevation;
+                    if v_elev > u_elev {
+                        FRICTION_FLAT
+                            .saturating_add((v_elev - u_elev).saturating_mul(UPHILL_PENALTY))
+                    } else if v_elev == u_elev {
+                        FRICTION_FLAT
+                    } else {
+                        FRICTION_DOWN
+                    }
+                };
+                let next_p = pressure.saturating_sub(drop);
+                if next_p >= 12 {
+                    water_buckets[next_p as usize].push((ni, pump_slot));
+                }
             }
         }
     }
@@ -627,7 +617,11 @@ pub fn update_water(world: &mut World) {
 
     world.scratch.active_pumps = active_pumps;
     world.scratch.water_seen = water_seen;
+    world.scratch.water_buckets = water_buckets;
     world.scratch.dirty_water_tiles = dirty_water_tiles;
+    world.scratch.cached_water_valid = true;
+    world.scratch.cached_water_version = world.water_version;
+    world.scratch.cached_water_source_sig = current_source_sig;
 }
 
 pub fn update_environment(world: &mut World) {
