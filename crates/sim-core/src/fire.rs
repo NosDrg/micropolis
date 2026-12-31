@@ -1,3 +1,6 @@
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+
 use crate::tile::{is_service_active, Tile, TileKind};
 use crate::world::World;
 
@@ -5,7 +8,46 @@ pub const POWER_FIRE_THRESHOLD: u8 = 50;
 pub const FIRE_SPREAD_THRESHOLD: u8 = 30;
 pub const FIRE_DAMAGE_THRESHOLD: u8 = 60;
 pub const FIRE_DAMAGE_INTERVAL: u64 = 5;
-pub const FIRE_STATION_RADIUS: i32 = 6;
+pub const MAX_FIRE_TRAVEL_COST: u32 = 80;
+pub const FAST_RESPONSE_COST: u32 = 40;
+pub const FULL_SUPPRESSION: u8 = 20;
+pub const DELAYED_SUPPRESSION: u8 = 10;
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+struct FireNode {
+    cost: u32,
+    idx: usize,
+}
+
+impl Ord for FireNode {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .cost
+            .cmp(&self.cost)
+            .then_with(|| other.idx.cmp(&self.idx))
+    }
+}
+
+impl PartialOrd for FireNode {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn is_fire_drivable(t: &Tile) -> bool {
+    matches!(t.kind, TileKind::Road | TileKind::Avenue) && t.water_depth < 15
+}
+
+fn fire_road_step_cost(t: &Tile) -> u32 {
+    let base = if t.kind == TileKind::Avenue { 8 } else { 10 };
+    let congestion_penalty = if t.congestion > 50 {
+        ((t.congestion as u32) - 50) / 5
+    } else {
+        0
+    };
+    let shallow_flood_penalty = if t.water_depth >= 5 { 10 } else { 0 };
+    base + congestion_penalty + shallow_flood_penalty
+}
 
 pub fn is_flammable(kind: TileKind) -> bool {
     matches!(
@@ -104,18 +146,119 @@ pub fn update_fire(world: &mut World) {
         }
     }
 
-    for &(sx, sy) in &stations {
-        for dy in -FIRE_STATION_RADIUS..=FIRE_STATION_RADIUS {
-            for dx in -FIRE_STATION_RADIUS..=FIRE_STATION_RADIUS {
-                if dx.abs() + dy.abs() > FIRE_STATION_RADIUS {
+    if !stations.is_empty() {
+        let n = w * h;
+        world.scratch.fire_stamp = world.scratch.fire_stamp.wrapping_add(1);
+        if world.scratch.fire_stamp == 0 {
+            world.scratch.fire_seen.fill(0);
+            world.scratch.fire_stamp = 1;
+        }
+        let stamp = world.scratch.fire_stamp;
+        if world.scratch.fire_seen.len() < n {
+            world.scratch.fire_seen.resize(n, 0);
+            world.scratch.fire_dist.resize(n, u32::MAX);
+        }
+
+        let mut open = BinaryHeap::new();
+        for &(sx, sy) in &stations {
+            for (nx, ny) in [
+                (sx.wrapping_sub(1), sy),
+                (sx + 1, sy),
+                (sx, sy.wrapping_sub(1)),
+                (sx, sy + 1),
+            ] {
+                if nx < w && ny < h {
+                    let ni = ny * w + nx;
+                    if is_fire_drivable(&world.tiles[ni]) {
+                        let cost = fire_road_step_cost(&world.tiles[ni]);
+                        if cost <= MAX_FIRE_TRAVEL_COST {
+                            let prev = if world.scratch.fire_seen[ni] == stamp {
+                                world.scratch.fire_dist[ni]
+                            } else {
+                                u32::MAX
+                            };
+                            if cost < prev {
+                                world.scratch.fire_seen[ni] = stamp;
+                                world.scratch.fire_dist[ni] = cost;
+                                open.push(FireNode { cost, idx: ni });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        while let Some(FireNode { cost, idx }) = open.pop() {
+            if world.scratch.fire_seen[idx] == stamp && cost > world.scratch.fire_dist[idx] {
+                continue;
+            }
+            let (x, y) = (idx % w, idx / w);
+            for (nx, ny) in [
+                (x.wrapping_sub(1), y),
+                (x + 1, y),
+                (x, y.wrapping_sub(1)),
+                (x, y + 1),
+            ] {
+                if nx < w && ny < h {
+                    let ni = ny * w + nx;
+                    if !is_fire_drivable(&world.tiles[ni]) {
+                        continue;
+                    }
+                    let next_cost = cost.saturating_add(fire_road_step_cost(&world.tiles[ni]));
+                    if next_cost > MAX_FIRE_TRAVEL_COST {
+                        continue;
+                    }
+                    let prev = if world.scratch.fire_seen[ni] == stamp {
+                        world.scratch.fire_dist[ni]
+                    } else {
+                        u32::MAX
+                    };
+                    if next_cost < prev {
+                        world.scratch.fire_seen[ni] = stamp;
+                        world.scratch.fire_dist[ni] = next_cost;
+                        open.push(FireNode {
+                            cost: next_cost,
+                            idx: ni,
+                        });
+                    }
+                }
+            }
+        }
+
+        for y in 0..h {
+            for x in 0..w {
+                let idx = y * w + x;
+                if next_fire[idx] == 0 {
                     continue;
                 }
-                let tx = sx as i32 + dx;
-                let ty = sy as i32 + dy;
-                if tx >= 0 && ty >= 0 && (tx as usize) < w && (ty as usize) < h {
-                    let idx = ty as usize * w + tx as usize;
-                    next_fire[idx] = next_fire[idx].saturating_sub(20);
+                let mut adj_station = false;
+                let mut min_road_cost = u32::MAX;
+                for (nx, ny) in [
+                    (x.wrapping_sub(1), y),
+                    (x + 1, y),
+                    (x, y.wrapping_sub(1)),
+                    (x, y + 1),
+                ] {
+                    if nx < w && ny < h {
+                        let ni = ny * w + nx;
+                        let nt = world.tiles[ni];
+                        if nt.kind == TileKind::FireStation && is_service_active(&nt) {
+                            adj_station = true;
+                            break;
+                        }
+                        if world.scratch.fire_seen[ni] == stamp {
+                            min_road_cost = min_road_cost.min(world.scratch.fire_dist[ni]);
+                        }
+                    }
                 }
+                let suppression = if adj_station || min_road_cost <= FAST_RESPONSE_COST {
+                    FULL_SUPPRESSION
+                } else if min_road_cost <= MAX_FIRE_TRAVEL_COST {
+                    DELAYED_SUPPRESSION
+                } else {
+                    0
+                };
+                next_fire[idx] = next_fire[idx].saturating_sub(suppression);
             }
         }
     }

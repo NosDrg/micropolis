@@ -784,6 +784,11 @@ mod tests {
             )
             .unwrap();
 
+        for x in 1..=4 {
+            w_active.apply_command(Command::Build { x, y: 0, kind: TileKind::Road }).unwrap();
+            w_inactive.apply_command(Command::Build { x, y: 0, kind: TileKind::Road }).unwrap();
+        }
+
         fire::update_fire(&mut w_active);
         fire::update_fire(&mut w_inactive);
         assert!(
@@ -795,6 +800,11 @@ mod tests {
         w_active.tiles[0].water_depth = 15;
         w_active.tiles[5].fire_intensity = 50;
         w_inactive.tiles[5].fire_intensity = 50;
+        for x in 1..=4 {
+            w_active.apply_command(Command::Build { x, y: 0, kind: TileKind::Road }).unwrap();
+            w_inactive.apply_command(Command::Build { x, y: 0, kind: TileKind::Road }).unwrap();
+        }
+
         fire::update_fire(&mut w_active);
         fire::update_fire(&mut w_inactive);
         assert_eq!(
@@ -876,6 +886,8 @@ mod tests {
         w.apply_command(Command::Build { x: 1, y: 0, kind: TileKind::WaterPump }).unwrap();
         w.apply_command(Command::Build { x: 1, y: 1, kind: TileKind::Water }).unwrap();
         w.apply_command(Command::Build { x: 2, y: 0, kind: TileKind::FireStation }).unwrap();
+        w.apply_command(Command::Build { x: 3, y: 0, kind: TileKind::Road }).unwrap();
+        w.apply_command(Command::Build { x: 4, y: 0, kind: TileKind::Road }).unwrap();
         w.set_tile(
             5,
             0,
@@ -1290,5 +1302,96 @@ mod tests {
         }
         assert_eq!(w.get_tile(1, 0).unwrap().water_depth, 0);
         assert_eq!(w.get_tile(2, 0).unwrap().hydro_output, 0);
+    }
+
+    #[test]
+    fn fire_station_requires_road_connectivity() {
+        let make = |with_road: bool| {
+            let mut w = World::new(6, 1, 101);
+            w.set_tile(
+                0,
+                0,
+                Tile { kind: TileKind::FireStation, powered: true, watered: true, ..Tile::default() },
+            )
+            .unwrap();
+            if with_road {
+                for x in 1..=3 {
+                    w.apply_command(Command::Build { x, y: 0, kind: TileKind::Road }).unwrap();
+                }
+            }
+            w.set_tile(
+                4,
+                0,
+                Tile { kind: TileKind::ZoneR, density: 2, fire_intensity: 50, ..Tile::default() },
+            )
+            .unwrap();
+            fire::update_fire(&mut w);
+            w.get_tile(4, 0).unwrap().fire_intensity
+        };
+
+        let no_road = make(false);
+        let with_road = make(true);
+        assert_eq!(no_road, 58); // 50 + 8 growth, 0 station suppression
+        assert_eq!(with_road, 38); // 50 + 8 - 20 full suppression
+    }
+
+    #[test]
+    fn flooded_road_blocks_fire_trucks() {
+        let mut w = World::new(6, 1, 102);
+        w.set_tile(
+            0,
+            0,
+            Tile { kind: TileKind::FireStation, powered: true, watered: true, ..Tile::default() },
+        )
+        .unwrap();
+        for x in 1..=3 {
+            w.apply_command(Command::Build { x, y: 0, kind: TileKind::Road }).unwrap();
+        }
+        w.tiles[2].water_depth = 20; // flooded bottleneck blocks trucks
+        w.set_tile(
+            4,
+            0,
+            Tile { kind: TileKind::ZoneR, density: 2, fire_intensity: 50, ..Tile::default() },
+        )
+        .unwrap();
+
+        fire::update_fire(&mut w);
+        assert_eq!(w.get_tile(4, 0).unwrap().fire_intensity, 58); // 0 station suppression
+    }
+
+    #[test]
+    fn congestion_and_shallow_flood_degrade_fire_suppression() {
+        let run = |congestion: u8, water_depth: u16| {
+            let mut w = World::new(6, 1, 103);
+            w.set_tile(
+                0,
+                0,
+                Tile { kind: TileKind::FireStation, powered: true, watered: true, ..Tile::default() },
+            )
+            .unwrap();
+            for x in 1..=3 {
+                w.set_tile(
+                    x,
+                    0,
+                    Tile { kind: TileKind::Road, congestion, water_depth, ..Tile::default() },
+                )
+                .unwrap();
+            }
+            w.set_tile(
+                4,
+                0,
+                Tile { kind: TileKind::ZoneR, density: 2, fire_intensity: 50, ..Tile::default() },
+            )
+            .unwrap();
+            fire::update_fire(&mut w);
+            w.get_tile(4, 0).unwrap().fire_intensity
+        };
+
+        // Clear road: 3 * 10 = 30 <= 40 -> -20 (50 + 8 - 20 = 38)
+        assert_eq!(run(0, 0), 38);
+        // Congested road (180): 3 * (10 + 26) = 108? Wait: use 2 tiles or congestion 100 -> 3 * (10 + 10) = 60 in 41..=80 -> -10 (48)
+        assert_eq!(run(100, 0), 48);
+        // Shallow flood (depth 8): 3 * (10 + 10) = 60 in 41..=80 -> -10 (48)
+        assert_eq!(run(0, 8), 48);
     }
 }

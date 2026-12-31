@@ -61,7 +61,7 @@ Each tick increments `tick += 1`, advances `rng` by one `u64`, and runs:
    - Flammable kinds: `ZoneR`, `ZoneC`, `ZoneI`, `PowerPlant`, `School`, plus `Park` during dry heatwaves (`temperature >= 30°C && soil_moisture < 10`); otherwise `Park`, `Road`, `FireStation`, etc. act as firebreaks.
    - Burning tiles: flood/rain (`water_depth >= 5` or `rain_intensity >= 3`) `-25`; `watered` `-10`; else `PowerPlant` or `density > 0` `+8` (cap 100); else `-15`.
    - Spread (`fire_intensity >= FIRE_SPREAD_THRESHOLD (30)` to orthogonal flammable neighbors with `water_depth < 5`): `delta = 8 + 4 * target.density + wind_mod (+14 downwind / -10 upwind / 0 cross) + temp_mod (+4 if >= 32°C & rain == 0, -4 if <= 5°C) - water_mod (12 if target.watered)`.
-   - Active `FireStation`s subtract `20` from `fire_intensity` within Manhattan radius `FIRE_STATION_RADIUS = 6`.
+   - Active `FireStation`s dispatch via bounded multi-source Dijkstra over drivable `Road`/`Avenue` tiles (`water_depth < 15`; `step_cost = (8 if Avenue else 10) + (if congestion > 50 { (congestion - 50) / 5 } else { 0 }) + (10 if water_depth >= 5 else 0)`): adjacent or `road_cost <= FAST_RESPONSE_COST (40)` applies `-FULL_SUPPRESSION (20)`, `41..=MAX_FIRE_TRAVEL_COST (80)` applies `-DELAYED_SUPPRESSION (10)`, unreachable applies `0`.
    - Every `FIRE_DAMAGE_INTERVAL = 5` ticks (`tick > 0`), `ZoneR/C/I` with `fire_intensity >= FIRE_DAMAGE_THRESHOLD (60)` lose `1` density.
 6. **`traffic::update_traffic`**:
    - Runs every `TRAFFIC_INTERVAL = 5` ticks (`tick > 0`); clears `traffic` and `commuters`.
