@@ -75,7 +75,7 @@ pub fn max_floors(kind: TileKind) -> u8 {
 pub fn unit_cost(kind: TileKind) -> i64 {
     match kind {
         TileKind::Empty | TileKind::Water => 0,
-        TileKind::PowerLine => 1,
+        TileKind::PowerLine | TileKind::WaterPipe => 1,
         TileKind::Road | TileKind::Park => 2,
         TileKind::Avenue => 4,
         TileKind::WaterTower | TileKind::ZoneR | TileKind::ZoneC | TileKind::ZoneI => 5,
@@ -213,10 +213,10 @@ pub fn validate_footprint(kind: TileKind, w: u16, h: u16, floors: u8) -> Result<
                 ));
             }
         }
-        TileKind::PowerLine => {
+        TileKind::PowerLine | TileKind::WaterPipe => {
             if min_dim != 1 || floors != 1 {
                 return Err(format!(
-                    "PowerLine must be 1xN or Nx1 with 1 floor, got {w}x{h} f={floors}"
+                    "{kind:?} must be 1xN or Nx1 with 1 floor, got {w}x{h} f={floors}"
                 ));
             }
         }

@@ -2823,4 +2823,273 @@ mod tests {
         assert_eq!(orig.buildings, reloaded.buildings);
         assert_eq!(orig.to_json().unwrap(), reloaded.to_json().unwrap());
     }
+
+    #[test]
+    fn off_road_water_pipe_transmission() {
+        let mut w = World::new(64, 32, 1001);
+        w.funds = 1_000_000;
+        // River strip along x=0..4
+        w.apply_command(Command::Build {
+            x: 0,
+            y: 0,
+            w: 4,
+            h: 32,
+            floors: 1,
+            kind: TileKind::Water,
+        })
+        .unwrap();
+        // WaterPump at (5, 4, 6x6) — 1 tile back from river (within 2-tile margin!) + PowerPlant adjacent
+        w.apply_command(Command::Build {
+            x: 5,
+            y: 4,
+            w: 6,
+            h: 6,
+            floors: 1,
+            kind: TileKind::WaterPump,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 5,
+            y: 10,
+            w: 12,
+            h: 12,
+            floors: 1,
+            kind: TileKind::PowerPlant,
+        })
+        .unwrap();
+        // Distant ZoneR at (32, 4, 8x8) separated by empty land (no roads)
+        w.apply_command(Command::Build {
+            x: 32,
+            y: 4,
+            w: 8,
+            h: 8,
+            floors: 2,
+            kind: TileKind::ZoneR,
+        })
+        .unwrap();
+
+        w.step(1);
+        let zr_before = w.buildings.iter().find(|b| b.kind == TileKind::ZoneR).unwrap();
+        assert!(!zr_before.watered);
+        assert_eq!(zr_before.water_ratio, 0);
+
+        // Connect WaterPump (x=11) to ZoneR (x=32) with WaterPipe (21x1)
+        w.apply_command(Command::Build {
+            x: 11,
+            y: 6,
+            w: 21,
+            h: 1,
+            floors: 1,
+            kind: TileKind::WaterPipe,
+        })
+        .unwrap();
+        w.step(1);
+        let zr_after = w.buildings.iter().find(|b| b.kind == TileKind::ZoneR).unwrap();
+        assert!(zr_after.watered);
+        assert_eq!(zr_after.water_ratio, 100);
+    }
+
+    #[test]
+    fn water_pump_power_on_cache_invalidation() {
+        let mut w = World::new(48, 24, 1002);
+        w.funds = 1_000_000;
+        w.apply_command(Command::Build {
+            x: 0,
+            y: 0,
+            w: 4,
+            h: 24,
+            floors: 1,
+            kind: TileKind::Water,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 4,
+            y: 4,
+            w: 6,
+            h: 6,
+            floors: 1,
+            kind: TileKind::WaterPump,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 10,
+            y: 6,
+            w: 10,
+            h: 1,
+            floors: 1,
+            kind: TileKind::WaterPipe,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 20,
+            y: 4,
+            w: 6,
+            h: 6,
+            floors: 2,
+            kind: TileKind::ZoneR,
+        })
+        .unwrap();
+
+        // Step 2 ticks without power so WaterGridCache is warm & dry
+        w.step(2);
+        assert!(!w.buildings.iter().find(|b| b.kind == TileKind::ZoneR).unwrap().watered);
+
+        // Now connect a PowerPlant to the WaterPump
+        w.apply_command(Command::Build {
+            x: 4,
+            y: 10,
+            w: 12,
+            h: 12,
+            floors: 1,
+            kind: TileKind::PowerPlant,
+        })
+        .unwrap();
+        w.step(1);
+        let zr = w.buildings.iter().find(|b| b.kind == TileKind::ZoneR).unwrap();
+        assert!(zr.watered, "powering on WaterPump must invalidate WaterGridCache immediately");
+        assert_eq!(zr.water_ratio, 100);
+    }
+
+    #[test]
+    fn water_pipe_cut_invalidates_downstream_water() {
+        let mut w = World::new(48, 24, 1003);
+        w.funds = 1_000_000;
+        w.apply_command(Command::Build {
+            x: 0,
+            y: 0,
+            w: 4,
+            h: 24,
+            floors: 1,
+            kind: TileKind::Water,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 4,
+            y: 4,
+            w: 6,
+            h: 6,
+            floors: 1,
+            kind: TileKind::WaterPump,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 4,
+            y: 10,
+            w: 12,
+            h: 12,
+            floors: 1,
+            kind: TileKind::PowerPlant,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 10,
+            y: 6,
+            w: 5,
+            h: 1,
+            floors: 1,
+            kind: TileKind::WaterPipe,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 15,
+            y: 6,
+            w: 1,
+            h: 1,
+            floors: 1,
+            kind: TileKind::WaterPipe,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 16,
+            y: 6,
+            w: 6,
+            h: 1,
+            floors: 1,
+            kind: TileKind::WaterPipe,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 22,
+            y: 4,
+            w: 6,
+            h: 6,
+            floors: 2,
+            kind: TileKind::ZoneR,
+        })
+        .unwrap();
+
+        w.step(1);
+        assert!(w.buildings.iter().find(|b| b.kind == TileKind::ZoneR).unwrap().watered);
+
+        let wv_before = w.water_version;
+        w.apply_command(Command::Bulldoze { x: 15, y: 6 }).unwrap();
+        assert!(w.water_version > wv_before);
+
+        w.step(1);
+        let zr = w.buildings.iter().find(|b| b.kind == TileKind::ZoneR).unwrap();
+        assert!(!zr.watered);
+        assert_eq!(zr.water_ratio, 0);
+    }
+
+    #[test]
+    fn save_load_v3_determinism_water_pipe() {
+        let mut orig = World::new(48, 24, 1004);
+        orig.funds = 1_000_000;
+        orig.apply_command(Command::Build {
+            x: 0,
+            y: 0,
+            w: 4,
+            h: 24,
+            floors: 1,
+            kind: TileKind::Water,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 4,
+            y: 4,
+            w: 6,
+            h: 6,
+            floors: 1,
+            kind: TileKind::WaterPump,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 4,
+            y: 10,
+            w: 12,
+            h: 12,
+            floors: 1,
+            kind: TileKind::PowerPlant,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 10,
+            y: 6,
+            w: 12,
+            h: 1,
+            floors: 1,
+            kind: TileKind::WaterPipe,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 22,
+            y: 4,
+            w: 6,
+            h: 6,
+            floors: 2,
+            kind: TileKind::ZoneR,
+        })
+        .unwrap();
+
+        orig.step(5);
+        let saved = orig.to_json().unwrap();
+        assert!(saved.contains("\"version\":3"));
+        let mut reloaded = World::from_json(&saved).unwrap();
+
+        orig.step(30);
+        reloaded.step(30);
+
+        assert_eq!(orig.buildings, reloaded.buildings);
+        assert_eq!(orig.to_json().unwrap(), reloaded.to_json().unwrap());
+    }
 }

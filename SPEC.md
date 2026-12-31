@@ -11,7 +11,7 @@
   - **Minimal Dependencies**: Only `serde`, `serde_json`, `rand`, and `rand_chacha`.
 
 ## Core Data Structures (`sim-core` — v3 Phase 1, 1 tile = 1m)
-- `TileKind` (`#[default] Empty`): `Empty`, `Water`, `Road`, `Avenue`, `Highway`, `Bridge`, `PowerLine`, `Substation`, `PowerPlant`, `HydroDam`, `WaterPump`, `WaterTower`, `FireHydrant`, `ZoneR`, `ZoneC`, `ZoneI`, `Park`, `FireStation`, `School`, `Hospital`, `GarbageFacility`.
+- `TileKind` (`#[default] Empty`): `Empty`, `Water`, `Road`, `Avenue`, `Highway`, `Bridge`, `PowerLine`, `Substation`, `PowerPlant`, `HydroDam`, `WaterPump`, `WaterTower`, `WaterPipe`, `FireHydrant`, `ZoneR`, `ZoneC`, `ZoneI`, `Park`, `FireStation`, `School`, `Hospital`, `GarbageFacility`.
 - `Tile` (compact): `kind: TileKind`, `elevation: u8`, `building_id: Option<u32>`, `powered: bool`, `watered: bool`, `traffic: u8`, `water_depth: u16`, `voltage: u8`, `water_pressure: u8`, `fire_intensity: u8`, `soil_moisture: u8` (`0..=100`), `congestion: u8` (`0..=200`).
 - `CoarseGrid` (`CHUNK_SIZE = 8`, `coarse_w = width.div_ceil(8)`, `coarse_h = height.div_ceil(8)`): stores `pollution: Vec<u8>` and `land_value: Vec<u8>` (default `50`), accessed via `World::coarse_idx`, `pollution_at`, `land_value_at`. `update_environment` runs entirely on `CoarseGrid`.
 - Active Chunks (`active_hydro_chunks`, `active_fire_chunks`, length `coarse_w * coarse_h`): `hydrology` and `fire` only process active chunks (+1-chunk halo for cross-border flow/spread), early-exit when none are active, and clear flags once dry/extinguished.
@@ -20,7 +20,7 @@
 - Footprint validation (`validate_footprint`, 1 tile = 1m):
   - Fixed: `FireHydrant` (`1x1`, f=1), `WaterTower` (`4x4`, f=1), `WaterPump` (`6x6`, f=1), `PowerPlant` (`12x12`, f=1).
   - Roads: `Road` (min dim `4`), `Avenue` (min dim `8`), `Highway` (min dim `12`), `Bridge` (min dim in `{4, 8, 12}`, max dim `<= 96`).
-  - Min–Max: `ZoneR`/`ZoneC`/`ZoneI` (`6..=24` x `6..=24`, `floors 1..=30`), `Park` (`4..=48` x `4..=48`, f=1), `School`/`FireStation`/`Hospital` (`8..=20` x `8..=20`, `floors 1..=4`), `GarbageFacility` (`6..=16` x `6..=16`, f=1), `Substation` (`4..=8` x `4..=8`, f=1), `PowerLine` (`1xN`/`Nx1`, f=1, allowed on land or water), `HydroDam` (min dim `4..=8`, max dim `8..=48`, f=1).
+  - Min–Max: `ZoneR`/`ZoneC`/`ZoneI` (`6..=24` x `6..=24`, `floors 1..=30`), `Park` (`4..=48` x `4..=48`, f=1), `School`/`FireStation`/`Hospital` (`8..=20` x `8..=20`, `floors 1..=4`), `GarbageFacility` (`6..=16` x `6..=16`, f=1), `Substation` (`4..=8` x `4..=8`, f=1), `PowerLine` (`1xN`/`Nx1`, f=1, allowed on land or water), `WaterPipe` (`1xN`/`Nx1`, f=1, low-loss water conductor), `HydroDam` (min dim `4..=8`, max dim `8..=48`, f=1).
 - `Command`:
   - `Build { x, y, w, h, floors, kind }` — validates bounds, footprint, no overlapping `building_id`, terrain (`Water` only for `Bridge`/`HydroDam`), deducts `unit_cost * area * floors + high_rise_surcharge`, stamps `tile.kind` and `tile.building_id = Some(id)`.
   - `UpgradeFloors { building_id, target_floors }` — validates `target_floors > b.floors` and within max floors; deducts `mobilization_fee (50 + 2*area) + (delta_base * 135) / 100 + surcharge_delta`.
@@ -69,9 +69,9 @@ Each tick increments `tick += 1`, advances `rng` by one `u64`, and runs:
    - Tile demand: `WaterPump = 5`, `FireStation`/`School = 4`, `ZoneR`/`ZoneC = 1 + 2 * density + hvac` (`hvac = 2` when `temperature >= 32°C` or `<= 5°C`), `ZoneI = 1 + 2 * density`. Effective load per tile: `demand * 100 / voltage`.
    - Tiered load shedding before tripping (`PLANT_CAPACITY = 100`): Tier 1 (`WaterPump`, `FireStation`, `School`), Tier 2 (`ZoneR`), Tier 3 (`ZoneC`, `ZoneI`). Sheds Tier 3 first, then Tier 2 (shed tiles end with `powered = false, voltage = 0` while staying conductive); only trips overloaded plants if still overloaded on Tier 1 alone.
 4. **`systems::update_water`**:
-   - Conductive kinds: `WaterPump`, `Road`, `Avenue`, `Bridge`, `ZoneR`, `ZoneC`, `ZoneI`, `FireStation`, `School`.
-   - Multi-source Dijkstra from `powered` `WaterPump`s orthogonally adjacent to `Water` (`PUMP_PRESSURE = 100`, `MIN_PRESSURE = 20`, `PUMP_CAPACITY = 60` tiles/pump).
-   - Pressure drop per step: `FRICTION_DOWN = 1` downhill, `FRICTION_FLAT = 2` flat, `2 + 15 * delta_elev` (`UPHILL_PENALTY = 15`) uphill.
+   - Conductive kinds: `WaterPump`, `WaterTower`, `WaterPipe`, `FireHydrant`, `Road`, `Avenue`, `Highway`, `Bridge`, `ZoneR`, `ZoneC`, `ZoneI`, `FireStation`, `School`, `Hospital`.
+   - Multi-source Dial's Algorithm from `powered` `WaterPump`s within a `2`-tile margin of `Water` (`PUMP_PRESSURE = 100`, `MIN_PRESSURE = 20`, `PUMP_CAPACITY = 4_000` tiles/pump). Active `WaterTower`s boost water delivery within `WATER_TOWER_RADIUS = 16` tiles.
+   - Pressure drop per step: `WaterPipe` (`0` downhill, `1` flat, `1 + 4 * delta_elev` uphill); other conductors (`1` downhill, `2` flat, `2 + 6 * delta_elev` uphill).
 5. **`fire::update_fire`**:
    - Early-exits if no tile has `fire_intensity > 0`. Double-buffered.
    - Flammable kinds: `ZoneR`, `ZoneC`, `ZoneI`, `PowerPlant`, `School`, plus `Park` during dry heatwaves (`temperature >= 30°C && soil_moisture < 10`); otherwise `Park`, `Road`, `FireStation`, etc. act as firebreaks.

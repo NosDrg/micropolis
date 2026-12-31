@@ -15,6 +15,7 @@ pub enum TileKind {
     HydroDam,
     WaterPump,
     WaterTower,
+    WaterPipe,
     FireHydrant,
     ZoneR,
     ZoneC,

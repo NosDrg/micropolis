@@ -213,6 +213,7 @@ impl World {
                         | TileKind::HydroDam
                         | TileKind::WaterPump
                         | TileKind::WaterTower
+                        | TileKind::WaterPipe
                         | TileKind::School
                         | TileKind::FireStation
                         | TileKind::Hospital

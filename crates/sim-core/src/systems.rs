@@ -13,7 +13,8 @@ pub const MIN_PRESSURE: u8 = 20;
 pub const PUMP_CAPACITY: usize = 4_000;
 pub const FRICTION_FLAT: u8 = 2;
 pub const FRICTION_DOWN: u8 = 1;
-pub const UPHILL_PENALTY: u8 = 15;
+pub const UPHILL_PENALTY: u8 = 6;
+pub const WATER_TOWER_RADIUS: usize = 16;
 pub const POLLUTION_RADIUS: i32 = 4;
 pub const BASE_LAND_VALUE: u8 = 50;
 pub const ZONE_GROWTH_INTERVAL: u64 = 5;
@@ -83,6 +84,7 @@ fn is_water_conductive(kind: TileKind) -> bool {
         kind,
         TileKind::WaterPump
             | TileKind::WaterTower
+            | TileKind::WaterPipe
             | TileKind::FireHydrant
             | TileKind::Road
             | TileKind::Avenue
@@ -535,25 +537,40 @@ pub fn update_water(world: &mut World) {
     let mut current_source_sig: u64 = 0xcbf29ce484222325;
 
     for (bidx, b) in world.buildings.iter().enumerate() {
-        if b.kind == TileKind::WaterPump && b.powered {
+        if b.kind == TileKind::WaterPump {
             let mut adj_water = false;
-            'water: for dy in 0..(b.h as usize) {
-                for dx in 0..(b.w as usize) {
-                    let x = b.x + dx;
-                    let y = b.y + dy;
-                    if neighbors(w, h, x, y)
-                        .any(|(nx, ny)| world.tiles[ny * w + nx].kind == TileKind::Water)
-                    {
-                        adj_water = true;
-                        break 'water;
+            if b.powered {
+                // Check within a 2-tile margin around the pump footprint for Water
+                let x0 = b.x.saturating_sub(2);
+                let y0 = b.y.saturating_sub(2);
+                let x1 = (b.x + (b.w as usize) + 2).min(w);
+                let y1 = (b.y + (b.h as usize) + 2).min(h);
+                'water: for y in y0..y1 {
+                    for x in x0..x1 {
+                        if world.tiles[y * w + x].kind == TileKind::Water {
+                            adj_water = true;
+                            break 'water;
+                        }
                     }
                 }
+                if adj_water {
+                    active_pumps.push(bidx);
+                }
             }
-            if adj_water {
-                active_pumps.push(bidx);
-                current_source_sig =
-                    (current_source_sig ^ (b.id as u64)).wrapping_mul(0x100000001b3);
-            }
+            // Hash pump power, damage, and water-access state so any change invalidates cache
+            current_source_sig = (current_source_sig
+                ^ ((b.id as u64) << 20
+                    | (adj_water as u64) << 16
+                    | (b.power_ratio as u64) << 8
+                    | (b.damage as u64)))
+                .wrapping_mul(0x100000001b3);
+        } else if b.kind == TileKind::WaterTower {
+            current_source_sig = (current_source_sig
+                ^ ((b.id as u64) << 24
+                    | (b.power_ratio as u64) << 16
+                    | (b.water_storage as u64) << 8
+                    | (b.damage as u64)))
+                .wrapping_mul(0x100000001b3);
         }
     }
 
@@ -656,11 +673,20 @@ pub fn update_water(world: &mut World) {
                 if water_seen[ni] == stamp || !is_water_conductive(world.tiles[ni].kind) {
                     continue;
                 }
+                let nt_kind = world.tiles[ni].kind;
                 let drop = if u_bid.is_some() && u_bid == world.tiles[ni].building_id {
                     0
                 } else {
                     let v_elev = world.tiles[ni].elevation;
-                    if v_elev > u_elev {
+                    if nt_kind == TileKind::WaterPipe {
+                        if v_elev > u_elev {
+                            1u8.saturating_add((v_elev - u_elev).saturating_mul(4))
+                        } else if v_elev == u_elev {
+                            1
+                        } else {
+                            0
+                        }
+                    } else if v_elev > u_elev {
                         FRICTION_FLAT
                             .saturating_add((v_elev - u_elev).saturating_mul(UPHILL_PENALTY))
                     } else if v_elev == u_elev {
@@ -704,6 +730,62 @@ pub fn update_water(world: &mut World) {
                 if b.watered && water_seen[ti] != stamp {
                     water_seen[ti] = stamp;
                     dirty_water_tiles.push(ti);
+                }
+            }
+        }
+    }
+
+    // Active pressurized WaterTowers boost water delivery within WATER_TOWER_RADIUS
+    let mut active_towers: Vec<(usize, usize, usize, usize, u8)> = Vec::new();
+    for b in &world.buildings {
+        if b.kind == TileKind::WaterTower && b.powered && b.watered && b.damage < 100 {
+            let ratio = b.scale_by_health(b.water_ratio as u32).min(100) as u8;
+            active_towers.push((b.x, b.y, b.w as usize, b.h as usize, ratio));
+        }
+    }
+    if !active_towers.is_empty() {
+        for b in &mut world.buildings {
+            if b.water_ratio >= 100 || !is_water_conductive(b.kind) {
+                continue;
+            }
+            let bx0 = b.x;
+            let by0 = b.y;
+            let bx1 = b.x + (b.w as usize);
+            let by1 = b.y + (b.h as usize);
+            for &(tx0, ty0, tw, th, tratio) in &active_towers {
+                let tx1 = tx0 + tw;
+                let ty1 = ty0 + th;
+                let dx = if bx1 < tx0 {
+                    tx0 - bx1
+                } else if tx1 < bx0 {
+                    bx0 - tx1
+                } else {
+                    0
+                };
+                let dy = if by1 < ty0 {
+                    ty0 - by1
+                } else if ty1 < by0 {
+                    by0 - ty1
+                } else {
+                    0
+                };
+                if dx + dy <= WATER_TOWER_RADIUS && tratio > b.water_ratio {
+                    b.water_ratio = tratio;
+                    b.watered = b.water_ratio >= 50;
+                    for ty in by0..by1 {
+                        for tx in bx0..bx1 {
+                            let ti = ty * w + tx;
+                            world.tiles[ti].watered = b.watered;
+                            if world.tiles[ti].water_pressure < 60 {
+                                world.tiles[ti].water_pressure = 60;
+                            }
+                            if water_seen[ti] != stamp {
+                                water_seen[ti] = stamp;
+                                dirty_water_tiles.push(ti);
+                            }
+                        }
+                    }
+                    break;
                 }
             }
         }

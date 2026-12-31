@@ -407,7 +407,7 @@ const COLORS = {
   ZoneR: '#3fb950', ZoneC: '#58a6ff', ZoneI: '#d29922',
   Road: '#484f58', Avenue: '#6e7681', Highway: '#8b949e', Bridge: '#a5d6ff',
   PowerPlant: '#f85149', PowerLine: '#facc15', Substation: '#14b8a6', HydroDam: '#79c0ff',
-  WaterPump: '#1f6feb', WaterTower: '#388bfd', FireHydrant: '#ff7b72',
+  WaterPump: '#1f6feb', WaterTower: '#388bfd', WaterPipe: '#06b6d4', FireHydrant: '#ff7b72',
   Park: '#238636', School: '#bc8cff', FireStation: '#ff4d4f',
   Hospital: '#ff6b9d', GarbageFacility: '#8b6f47'
 };
@@ -421,7 +421,7 @@ const MAX_FLOORS = {
 };
 
 const UNIT_COSTS = {
-  Empty: 0, Water: 0, PowerLine: 1, Road: 2, Park: 2, Avenue: 4,
+  Empty: 0, Water: 0, PowerLine: 1, WaterPipe: 1, Road: 2, Park: 2, Avenue: 4,
   WaterTower: 5, ZoneR: 5, ZoneC: 5, ZoneI: 5, Highway: 6, Substation: 6, GarbageFacility: 7,
   WaterPump: 8, School: 8, FireStation: 8, Bridge: 10, PowerPlant: 10,
   Hospital: 10, HydroDam: 12, FireHydrant: 15
@@ -471,7 +471,8 @@ const CATEGORIES = {
       { kind: 'Substation', hint: '4–8m' },
       { kind: 'HydroDam', hint: '4–8×8–48m' },
       { kind: 'WaterPump', hint: '6×6m' },
-      { kind: 'WaterTower', hint: '4×4m' }
+      { kind: 'WaterTower', hint: '4×4m' },
+      { kind: 'WaterPipe', hint: '1×N' }
     ]
   },
   services: {
@@ -509,7 +510,7 @@ let pulseTarget = null;
 let viewMode = '2d';
 let THREE_MOD = null, OrbitControls_MOD = null, GLTFLoader_MOD = null;
 let renderer3d = null, scene3d = null, camera3d = null, controls3d = null;
-let terrainGroup3d = null, buildingsGroup3d = null;
+let terrainGroup3d = null, buildingsGroup3d = null, terrainGrid3d = null;
 let pickableMeshes3d = [], loadedGLBs = {}, glbsLoading = false;
 let raf3d = null;
 let down3dX = 0, down3dY = 0;
@@ -850,8 +851,8 @@ function validateFootprint(kind, x, y, w, h, floors) {
   if (kind === 'Substation') {
     return (w >= 4 && w <= 8 && h >= 4 && h <= 8 && floors === 1) ? null : 'Substation must be 4–8m × 4–8m (1F)';
   }
-  if (kind === 'PowerLine') {
-    return (mn === 1 && floors === 1) ? null : 'PowerLine must be 1×N or N×1 (1F)';
+  if (kind === 'PowerLine' || kind === 'WaterPipe') {
+    return (mn === 1 && floors === 1) ? null : `${kind} must be 1×N or N×1 (1F)`;
   }
   if (kind === 'HydroDam') return (mn >= 4 && mn <= 8 && mx >= 8 && mx <= 48 && floors === 1) ? null : 'HydroDam must be 4–8m × 8–48m';
   return null;
@@ -875,7 +876,7 @@ function computeGhost() {
       const err = validateFootprint(kind, hoverTile.tx, hoverTile.ty, fw, fh, 1);
       return { kind, x: hoverTile.tx, y: hoverTile.ty, w: fw, h: fh, floors: 1, err };
     }
-    if (kind === 'PowerLine') {
+    if (kind === 'PowerLine' || kind === 'WaterPipe') {
       if (drawing && dragStartTile) {
         const dx = hoverTile.tx - dragStartTile.tx;
         const dy = hoverTile.ty - dragStartTile.ty;
@@ -910,7 +911,7 @@ function computeGhost() {
   if (mode === 'road') {
     const kind = activeRoadKind;
     const rw = getRoadWidth(kind);
-    if (kind === 'PowerLine') {
+    if (kind === 'PowerLine' || kind === 'WaterPipe') {
       if (drawing && dragStartTile) {
         const dx = hoverTile.tx - dragStartTile.tx;
         const dy = hoverTile.ty - dragStartTile.ty;
@@ -1502,8 +1503,8 @@ function render() {
       ctx.fillText(b.floors + 'F', b.x + b.w / 2, b.y + b.h / 2);
     }
 
-    // 4a. On-Canvas Roof Alert Icons (skip roads/parks/powerlines)
-    if (!['Road','Avenue','Highway','Bridge','Park','PowerLine','Water','Empty'].includes(b.kind)) {
+    // 4a. On-Canvas Roof Alert Icons (skip roads/parks/powerlines/waterpipes)
+    if (!['Road','Avenue','Highway','Bridge','Park','PowerLine','WaterPipe','Water','Empty'].includes(b.kind)) {
       const alerts = [];
       const reqPower = ['ZoneR','ZoneC','ZoneI','School','FireStation','Hospital','WaterPump','WaterTower','GarbageFacility'].includes(b.kind);
       const reqWater = ['ZoneR','ZoneC','ZoneI','School','FireStation','Hospital','FireHydrant'].includes(b.kind);
@@ -1828,17 +1829,28 @@ function panLoop(ts) {
 requestAnimationFrame(panLoop);
 
 /* ==================== THREE.JS 3D VIEW MODE ==================== */
-function sampleElevation3D(wx, wy) {
-  if (!terrain) return 0;
-  const cx = Math.max(0, Math.min(terrain.coarse_w - 1, Math.floor(wx / terrain.chunk_size)));
-  const cy = Math.max(0, Math.min(terrain.coarse_h - 1, Math.floor(wy / terrain.chunk_size)));
-  const ci = cy * terrain.coarse_w + cx;
-  if (terrain.water_mask && terrain.water_mask[ci]) return 0;
-  return (terrain.elevations[ci] || 0) * ELEV_SCALE_3D;
+function getTerrainMeshHeight(wx, wz) {
+  if (!terrainGrid3d) return 0;
+  const { segX, segY, width, height, heights } = terrainGrid3d;
+  const u = Math.max(0, Math.min(segX, (wx / width) * segX));
+  const v = Math.max(0, Math.min(segY, (wz / height) * segY));
+  const ix = Math.min(segX - 1, Math.floor(u));
+  const iz = Math.min(segY - 1, Math.floor(v));
+  const fx = u - ix;
+  const fz = v - iz;
+  const cols = segX + 1;
+  const h00 = heights[iz * cols + ix];
+  const h10 = heights[iz * cols + ix + 1];
+  const h01 = heights[(iz + 1) * cols + ix];
+  const h11 = heights[(iz + 1) * cols + ix + 1];
+  const top = h00 * (1 - fx) + h10 * fx;
+  const bot = h01 * (1 - fx) + h11 * fx;
+  return top * (1 - fz) + bot * fz;
 }
 
 function buildingHeight3D(b) {
   if (['Road', 'Avenue', 'Highway', 'Bridge', 'Park'].includes(b.kind)) return 0.35;
+  if (b.kind === 'WaterPipe') return 0.45;
   if (b.kind === 'PowerLine') return 3.0;
   if (b.kind === 'Substation') return 4.5;
   if (b.kind === 'FireHydrant') return 1.2;
@@ -2018,6 +2030,7 @@ function rebuild3DTerrain() {
 
   const pos = geo.attributes.position;
   const colors = new Float32Array(pos.count * 3);
+  const heights = new Float32Array(pos.count);
   const cWater = new THREE.Color('#1d4ed8');
   const cLow = new THREE.Color('#1f3628');
   const cMid = new THREE.Color('#324a34');
@@ -2034,6 +2047,7 @@ function rebuild3DTerrain() {
     const e = terrain.elevations[ci] || 0;
     const y = isWater ? 0 : e * ELEV_SCALE_3D;
     pos.setY(i, y);
+    heights[i] = y;
 
     if (isWater) {
       tmp.copy(cWater);
@@ -2048,6 +2062,7 @@ function rebuild3DTerrain() {
   }
   geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
   geo.computeVertexNormals();
+  terrainGrid3d = { segX, segY, width: terrain.width, height: terrain.height, heights };
 
   const mat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.92, metalness: 0.02 });
   terrainGroup3d.add(new THREE.Mesh(geo, mat));
@@ -2090,6 +2105,34 @@ function sync3DBuildings() {
   const selTint = new THREE.Color('#bae6fd');
   const boxWarn = new THREE.Color('#7f1d1d');
   const reqUtil = new Set(['ZoneR','ZoneC','ZoneI','School','FireStation','Hospital']);
+  const solidKinds = new Set([
+    'ZoneR','ZoneC','ZoneI','Hospital','School','PowerPlant','WaterPump',
+    'WaterTower','Substation','FireStation','GarbageFacility'
+  ]);
+  const roadKinds = new Set(['Road','Avenue','Highway','Bridge']);
+
+  // Building Foundation Plinths under all solid buildings so sloped terrain never shows gaps
+  const solidBuildings = snapshot.buildings.filter(b => solidKinds.has(b.kind));
+  if (solidBuildings.length > 0) {
+    const PLINTH_H = 2.8;
+    const pGeo = new THREE.BoxGeometry(1, 1, 1);
+    const pMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.92, metalness: 0.05 });
+    const pMesh = new THREE.InstancedMesh(pGeo, pMat, solidBuildings.length);
+    pMesh.userData = { disposeGeo: true, disposeMat: true };
+    for (let i = 0; i < solidBuildings.length; i++) {
+      const b = solidBuildings[i];
+      const cx = b.x + b.w / 2, cz = b.y + b.h / 2;
+      const baseElev = getTerrainMeshHeight(cx, cz);
+      dummy.position.set(cx, baseElev - PLINTH_H / 2 + 0.05, cz);
+      dummy.rotation.set(0, 0, 0);
+      dummy.scale.set(b.w, PLINTH_H, b.h);
+      dummy.updateMatrix();
+      pMesh.setMatrixAt(i, dummy.matrix);
+    }
+    pMesh.instanceMatrix.needsUpdate = true;
+    pMesh.computeBoundingSphere();
+    buildingsGroup3d.add(pMesh);
+  }
 
   for (const [key, items] of groups.entries()) {
     const count = items.length;
@@ -2104,10 +2147,11 @@ function sync3DBuildings() {
         const b = items[i];
         const h = buildingHeight3D(b);
         const cx = b.x + b.w / 2, cz = b.y + b.h / 2;
-        const baseElev = sampleElevation3D(cx, cz);
-        dummy.position.set(cx, baseElev + h / 2, cz);
+        const baseElev = getTerrainMeshHeight(cx, cz);
+        const isRoad = roadKinds.has(b.kind);
+        dummy.position.set(cx, baseElev + h / 2 + (isRoad ? 0.08 : 0), cz);
         dummy.rotation.set(0, 0, 0);
-        dummy.scale.set(b.w, h, b.h);
+        dummy.scale.set(isRoad ? b.w * 1.02 : b.w, h, isRoad ? b.h * 1.02 : b.h);
         dummy.updateMatrix();
         mesh.setMatrixAt(i, dummy.matrix);
 
@@ -2129,10 +2173,22 @@ function sync3DBuildings() {
         const b = items[i];
         const h = buildingHeight3D(b);
         const cx = b.x + b.w / 2, cz = b.y + b.h / 2;
-        const baseElev = sampleElevation3D(cx, cz);
-        dummy.position.set(cx, baseElev, cz);
-        dummy.rotation.set(0, 0, 0);
-        dummy.scale.set(b.w, h, b.h);
+        const baseElev = getTerrainMeshHeight(cx, cz);
+        const isRoad = roadKinds.has(b.kind);
+        if (isRoad) {
+          dummy.position.set(cx, baseElev + 0.08, cz);
+          if (b.w > b.h) {
+            dummy.rotation.set(0, Math.PI / 2, 0);
+            dummy.scale.set(b.h * 1.02, h, b.w * 1.02);
+          } else {
+            dummy.rotation.set(0, 0, 0);
+            dummy.scale.set(b.w * 1.02, h, b.h * 1.02);
+          }
+        } else {
+          dummy.position.set(cx, baseElev, cz);
+          dummy.rotation.set(0, 0, 0);
+          dummy.scale.set(b.w, h, b.h);
+        }
         dummy.updateMatrix();
         matrices[i] = dummy.matrix.clone();
 
@@ -2161,7 +2217,7 @@ function sync3DBuildings() {
 
 function focus3DAt(wx, wy, dist = null) {
   if (!controls3d || !camera3d) return;
-  const elev = sampleElevation3D(wx, wy);
+  const elev = getTerrainMeshHeight(wx, wy);
   const offset = camera3d.position.clone().sub(controls3d.target);
   if (dist !== null) {
     offset.setLength(dist);
@@ -2193,7 +2249,7 @@ async function setViewMode(next) {
     const wx = (viewW / 2 - camX) / zoom;
     const wy = (viewH / 2 - camY) / zoom;
     const dist = Math.max(30, Math.min((terrain ? terrain.width : 256) * 1.1, viewH / Math.max(0.5, zoom)));
-    const elev = sampleElevation3D(wx, wy);
+    const elev = getTerrainMeshHeight(wx, wy);
     controls3d.target.set(wx, elev, wy);
     camera3d.position.set(wx, elev + dist * 0.65, wy + dist * 0.72);
     controls3d.update();
