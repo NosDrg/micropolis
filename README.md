@@ -1,58 +1,60 @@
-# Open Source Micropolis, based on the original SimCity Classic from Maxis, by Will Wright. #
+# Micropolis (Rust City Simulation Workspace)
 
-This is the source code for Micropolis (based on [SimCity](http://en.wikipedia.org/wiki/SimCity_(1989_video_game))), released under the GPL. Micropolis is based on the original SimCity from Electronic Arts / Maxis, and designed and written by Will Wright.
+A headless, deterministic city simulation engine in Rust with weather, hydrology, voltage-drop power grids, elevation-pressurized water networks, wind-driven fire & pollution, A* traffic, and an NDJSON CLI for AI agents and batch experiments.
 
-# NOTE: Please See: [MicropolisCore](https://github.com/SimHacker/MicropolisCore)
+## Architecture
 
-This "micropolis" repo is mainly for historical purpose, and it's probably better to use the newer [MicropolisCore](https://github.com/SimHacker/MicropolisCore) repo for development. 
+```text
+sim-cli  (crates/sim-api/src/bin/sim-cli.rs) — Headless NDJSON runner (stdin/file -> CitySummary stdout)
+  └── sim-api  (crates/sim-api)              — Session, JSON commands, CitySummary, RegionView, WorldSnapshot
+        └── sim-core (crates/sim-core)       — Deterministic simulation engine (ChaCha8Rng, flat grid, 8 systems)
+```
 
-I rebooted micropolis into the fresh new [MicropolisCore](https://github.com/SimHacker/MicropolisCore) repo, without all the old X11/TCL/Tk stuff.
+## Quick Start
 
-[MicropolisCore](https://github.com/SimHacker/MicropolisCore) is a C++ rewrite/refactor/cleanup of the original C code into a simulation engine that's independent of the user interface. 
+Run the full workspace test suite:
 
-The full lineage of the code is C64 => Mac => SunOS/NeWS/HyperLook => Unix/X11/TCL/Tk + multiplayer => Linux/X11/TCL/Tk + multiplayer => OLPC/X11/TCL/Tk (single player) => C++ MicropolisCore => C++/SWIG/Python/PyGTK => C++/SWIG/Python/TurboGears/AMF/Flash/OpenLaszlo => C++/Emscripten/Embind/TypeScript/SvelteKit.
+```bash
+cargo test --workspace
+```
 
-Now it compiles with emscripten/embind into WASM, and it's possible to run it "headless" in node, or with any kind of user interface in the browser.
+Run the 1,000-tick release stress test:
 
-So if you're making something new, you should use [MicropolisCore](https://github.com/SimHacker/MicropolisCore), but if you're into retrocomputing and want to renovate the TCL version, or even the old PyGTK or Python/TurboGears/AMF/Flash/OpenLaszlo version, then this repo's got what you need!
+```bash
+cargo test --release --test stress_1000_ticks
+```
 
-## [Description](../wiki/Description.md) ##
-A description of the Micropolis project source code release.
+Run the headless release benchmark (32x32 and 64x64 populated maps; optional `-- --ticks <N>` override):
 
-## [News](../wiki/News.md) ##
-The latest news about recent development.
+```bash
+cargo run --release -p sim-core --example bench_headless
+```
 
-## [DevelopmentPlan](../wiki/DevelopmentPlan.md) ##
-The development plan, and a high level description of tasks that need to be done.
+## `sim-cli` Usage
 
-## [ThePlan](../wiki/ThePlan.md) ##
-Older development plan for the TCL/Tk version of Micropolis and the C++/Python version too.
+`sim-cli` reads NDJSON commands (a single `Command` or a JSON array of `Command`s per line) from `stdin` or `--input`, and emits `CitySummary` JSON lines to `stdout`.
 
-## [Assets](../wiki/Assets.md) ##
-List of art and text assets, and work that needs to be done for Micropolis.
+### Example 1: Pipe NDJSON commands with procedural terrain and periodic summaries
 
-## [Micropolis Public Name License](../wiki/MicropolisPublicNameLicense.md) ##
-The name/term "MICROPOLIS" is a registered trademark owned by and
-exclusively licensed to Micropolis GmbH (Micropolis Corporation, the
-"licensor"). It is here (upstream) licensed to the authors/publishers of
-the "Micropolis" city simulation game and its source code (the project or
-"licensee(s)").
+```bash
+printf '%s\n' \
+  '{"Build":{"x":2,"y":2,"kind":"PowerPlant"}}' \
+  '{"Build":{"x":3,"y":2,"kind":"ZoneR"}}' \
+  '{"Build":{"x":4,"y":2,"kind":"Road"}}' \
+  '{"Step":{"ticks":50}}' \
+| cargo run --bin sim-cli -- --width 32 --height 32 --seed 42 --terrain --every 25
+```
 
-## Documentation ##
+### Example 2: Save and resume a deterministic session
 
-This is the old documentation of the HyperLook version of SimCity, converted to wiki text.
-It needs to be brought up to date and illustrated.
+```bash
+# Run 50 ticks and save session state
+echo '{"Step":{"ticks":50}}' | cargo run --bin sim-cli -- --terrain --seed 42 --save city.json
 
-  * [Introduction](../wiki/Introduction.md)
-  * [Tutorial](../wiki/Tutorial.md)
-  * [User Reference](../wiki/UserReference.md)
-  * [Inside The Simulator](../wiki/InsideTheSimulator.md)
-  * [History Of Cities And City Planning](../wiki/History.md)
-  * [Bibliography](../wiki/Bibliography.md)
-  * [Credits](../wiki/Credits.md)
+# Resume from city.json for another 50 ticks
+echo '{"Step":{"ticks":50}}' | cargo run --bin sim-cli -- --load city.json --every 25 --save city.json
+```
 
-## [License](../wiki/License.md) ##
-The Micropolis GPL license.
+## Specification
 
-## Tools ##
-[![](http://wingware.com/images/coded-with-logo-129x66.png)](http://wingware.com/)
+See [SPEC.md](SPEC.md) for the complete simulation rules, `World::step()` execution order, data structures, numeric constants, and `sim-api` / `sim-cli` contracts.
