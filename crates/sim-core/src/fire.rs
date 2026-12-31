@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
 use crate::tile::{is_service_active, Tile, TileKind};
-use crate::world::World;
+use crate::world::{World, CHUNK_SIZE};
 
 pub const POWER_FIRE_THRESHOLD: u8 = 50;
 pub const FIRE_SPREAD_THRESHOLD: u8 = 30;
@@ -78,82 +78,148 @@ pub fn is_tile_flammable(tile: &Tile, temperature: i8) -> bool {
 }
 
 pub fn update_fire(world: &mut World) {
-    if !world.tiles.iter().any(|t| t.fire_intensity > 0) {
+    let (w, h) = (world.width, world.height);
+    if w == 0 || h == 0 {
+        return;
+    }
+    if !world.active_fire_chunks.iter().any(|&a| a) {
         return;
     }
 
-    let (w, h) = (world.width, world.height);
-    let mut next_fire = std::mem::take(&mut world.scratch.next_fire);
-    next_fire.clear();
-    next_fire.resize(w * h, 0);
+    let (cw, ch) = (world.coarse.width, world.coarse.height);
+    let cn = cw * ch;
 
-    for idx in 0..world.tiles.len() {
-        let t = world.tiles[idx];
-        if !is_tile_flammable(&t, world.temperature) {
-            next_fire[idx] = 0;
-            continue;
-        }
-        let mut f = t.fire_intensity;
-        if f > 0 {
-            if t.water_depth >= 5 || world.rain_intensity >= 3 {
-                f = f.saturating_sub(25);
-            } else if t.watered {
-                f = f.saturating_sub(10);
-            } else if t.kind == TileKind::PowerPlant || t.building_id.is_some() {
-                f = f.saturating_add(8).min(100);
-            } else {
-                f = f.saturating_sub(15);
+    let mut proc_chunks = std::mem::take(&mut world.scratch.next_active_chunks);
+    proc_chunks.clear();
+    proc_chunks.resize(cn, false);
+    for cy in 0..ch {
+        for cx in 0..cw {
+            let ci = cy * cw + cx;
+            if world.active_fire_chunks[ci] {
+                proc_chunks[ci] = true;
+                if cx > 0 {
+                    proc_chunks[ci - 1] = true;
+                }
+                if cx + 1 < cw {
+                    proc_chunks[ci + 1] = true;
+                }
+                if cy > 0 {
+                    proc_chunks[ci - cw] = true;
+                }
+                if cy + 1 < ch {
+                    proc_chunks[ci + cw] = true;
+                }
             }
         }
-        next_fire[idx] = f;
     }
 
-    let (wx, wy) = world.wind;
-    for y in 0..h {
-        for x in 0..w {
-            let idx = y * w + x;
-            let t = world.tiles[idx];
-            if !is_tile_flammable(&t, world.temperature) || t.fire_intensity < FIRE_SPREAD_THRESHOLD
-            {
+    let mut next_fire = std::mem::take(&mut world.scratch.next_fire);
+    if next_fire.len() != w * h {
+        next_fire.resize(w * h, 0);
+    }
+
+    // Pass 1: Update burning intensity on active chunks, zero-init halo chunks
+    for cy in 0..ch {
+        let y0 = cy * CHUNK_SIZE;
+        let y1 = (y0 + CHUNK_SIZE).min(h);
+        for cx in 0..cw {
+            let ci = cy * cw + cx;
+            if !proc_chunks[ci] {
                 continue;
             }
-            for (dx, dy) in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)] {
-                let nx = x as i32 + dx;
-                let ny = y as i32 + dy;
-                if nx < 0 || ny < 0 || (nx as usize) >= w || (ny as usize) >= h {
-                    continue;
-                }
-                let ni = ny as usize * w + nx as usize;
-                let nt = world.tiles[ni];
-                if !is_tile_flammable(&nt, world.temperature) || nt.water_depth >= 5 {
-                    continue;
-                }
-                let dot = dx * (wx as i32) + dy * (wy as i32);
-                let wind_mod: i16 = if dot > 0 {
-                    14
-                } else if dot < 0 {
-                    -10
-                } else {
-                    0
-                };
-                let water_mod: i16 = if nt.watered { 12 } else { 0 };
-                let temp_mod: i16 = if world.temperature >= 32 && world.rain_intensity == 0 {
-                    4
-                } else if world.temperature <= 5 {
-                    -4
-                } else {
-                    0
-                };
-                let fuel_mod: i16 = if nt.building_id.is_some() { 4 } else { 0 };
-                let delta = 8 + fuel_mod + wind_mod + temp_mod - water_mod;
-                if delta > 0 {
-                    next_fire[ni] = next_fire[ni].saturating_add(delta as u8).min(100);
+            let is_active = world.active_fire_chunks[ci];
+            let x0 = cx * CHUNK_SIZE;
+            let x1 = (x0 + CHUNK_SIZE).min(w);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let idx = y * w + x;
+                    if !is_active {
+                        next_fire[idx] = world.tiles[idx].fire_intensity;
+                        continue;
+                    }
+                    let t = world.tiles[idx];
+                    if !is_tile_flammable(&t, world.temperature) {
+                        next_fire[idx] = 0;
+                        continue;
+                    }
+                    let mut f = t.fire_intensity;
+                    if f > 0 {
+                        if t.water_depth >= 5 || world.rain_intensity >= 3 {
+                            f = f.saturating_sub(25);
+                        } else if t.watered {
+                            f = f.saturating_sub(10);
+                        } else if t.kind == TileKind::PowerPlant || t.building_id.is_some() {
+                            f = f.saturating_add(8).min(100);
+                        } else {
+                            f = f.saturating_sub(15);
+                        }
+                    }
+                    next_fire[idx] = f;
                 }
             }
         }
     }
 
-    // Active FireHydrant suppression (-8/tick within Manhattan radius 8)
+    // Pass 2: Spread from active chunks (may cross into halo chunks)
+    let (wx, wy) = world.wind;
+    for cy in 0..ch {
+        let y0 = cy * CHUNK_SIZE;
+        let y1 = (y0 + CHUNK_SIZE).min(h);
+        for cx in 0..cw {
+            let ci = cy * cw + cx;
+            if !world.active_fire_chunks[ci] {
+                continue;
+            }
+            let x0 = cx * CHUNK_SIZE;
+            let x1 = (x0 + CHUNK_SIZE).min(w);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let idx = y * w + x;
+                    let t = world.tiles[idx];
+                    if !is_tile_flammable(&t, world.temperature)
+                        || t.fire_intensity < FIRE_SPREAD_THRESHOLD
+                    {
+                        continue;
+                    }
+                    for (dx, dy) in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)] {
+                        let nx = x as i32 + dx;
+                        let ny = y as i32 + dy;
+                        if nx < 0 || ny < 0 || (nx as usize) >= w || (ny as usize) >= h {
+                            continue;
+                        }
+                        let ni = ny as usize * w + nx as usize;
+                        let nt = world.tiles[ni];
+                        if !is_tile_flammable(&nt, world.temperature) || nt.water_depth >= 5 {
+                            continue;
+                        }
+                        let dot = dx * (wx as i32) + dy * (wy as i32);
+                        let wind_mod: i16 = if dot > 0 {
+                            14
+                        } else if dot < 0 {
+                            -10
+                        } else {
+                            0
+                        };
+                        let water_mod: i16 = if nt.watered { 12 } else { 0 };
+                        let temp_mod: i16 = if world.temperature >= 32 && world.rain_intensity == 0 {
+                            4
+                        } else if world.temperature <= 5 {
+                            -4
+                        } else {
+                            0
+                        };
+                        let fuel_mod: i16 = if nt.building_id.is_some() { 4 } else { 0 };
+                        let delta = 8 + fuel_mod + wind_mod + temp_mod - water_mod;
+                        if delta > 0 {
+                            next_fire[ni] = next_fire[ni].saturating_add(delta as u8).min(100);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 3: Active FireHydrant suppression (-8/tick within Manhattan radius 8)
     for b in &world.buildings {
         if b.kind == TileKind::FireHydrant && b.watered {
             let hx = b.x;
@@ -175,13 +241,19 @@ pub fn update_fire(world: &mut World) {
         }
     }
 
+    // Pass 4: Active FireStation road dispatch
     let mut stations = std::mem::take(&mut world.scratch.fire_stations);
     stations.clear();
-    for y in 0..h {
-        for x in 0..w {
-            let t = world.tiles[y * w + x];
-            if t.kind == TileKind::FireStation && is_service_active(&t) {
-                stations.push((x, y));
+    for b in &world.buildings {
+        if b.kind == TileKind::FireStation && b.powered && b.watered {
+            for dy in 0..(b.h as usize) {
+                for dx in 0..(b.w as usize) {
+                    let x = b.x + dx;
+                    let y = b.y + dy;
+                    if is_service_active(&world.tiles[y * w + x]) {
+                        stations.push((x, y));
+                    }
+                }
             }
         }
     }
@@ -265,46 +337,79 @@ pub fn update_fire(world: &mut World) {
             }
         }
 
-        for y in 0..h {
-            for x in 0..w {
-                let idx = y * w + x;
-                if next_fire[idx] == 0 {
+        for cy in 0..ch {
+            let y0 = cy * CHUNK_SIZE;
+            let y1 = (y0 + CHUNK_SIZE).min(h);
+            for cx in 0..cw {
+                let ci = cy * cw + cx;
+                if !proc_chunks[ci] {
                     continue;
                 }
-                let mut adj_station = false;
-                let mut min_road_cost = u32::MAX;
-                for (nx, ny) in [
-                    (x.wrapping_sub(1), y),
-                    (x + 1, y),
-                    (x, y.wrapping_sub(1)),
-                    (x, y + 1),
-                ] {
-                    if nx < w && ny < h {
-                        let ni = ny * w + nx;
-                        let nt = world.tiles[ni];
-                        if nt.kind == TileKind::FireStation && is_service_active(&nt) {
-                            adj_station = true;
-                            break;
+                let x0 = cx * CHUNK_SIZE;
+                let x1 = (x0 + CHUNK_SIZE).min(w);
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let idx = y * w + x;
+                        if next_fire[idx] == 0 {
+                            continue;
                         }
-                        if world.scratch.fire_seen[ni] == stamp {
-                            min_road_cost = min_road_cost.min(world.scratch.fire_dist[ni]);
+                        let mut adj_station = false;
+                        let mut min_road_cost = u32::MAX;
+                        for (nx, ny) in [
+                            (x.wrapping_sub(1), y),
+                            (x + 1, y),
+                            (x, y.wrapping_sub(1)),
+                            (x, y + 1),
+                        ] {
+                            if nx < w && ny < h {
+                                let ni = ny * w + nx;
+                                let nt = world.tiles[ni];
+                                if nt.kind == TileKind::FireStation && is_service_active(&nt) {
+                                    adj_station = true;
+                                    break;
+                                }
+                                if world.scratch.fire_seen[ni] == stamp {
+                                    min_road_cost = min_road_cost.min(world.scratch.fire_dist[ni]);
+                                }
+                            }
                         }
+                        let suppression = if adj_station || min_road_cost <= FAST_RESPONSE_COST {
+                            FULL_SUPPRESSION
+                        } else if min_road_cost <= MAX_FIRE_TRAVEL_COST {
+                            DELAYED_SUPPRESSION
+                        } else {
+                            0
+                        };
+                        next_fire[idx] = next_fire[idx].saturating_sub(suppression);
                     }
                 }
-                let suppression = if adj_station || min_road_cost <= FAST_RESPONSE_COST {
-                    FULL_SUPPRESSION
-                } else if min_road_cost <= MAX_FIRE_TRAVEL_COST {
-                    DELAYED_SUPPRESSION
-                } else {
-                    0
-                };
-                next_fire[idx] = next_fire[idx].saturating_sub(suppression);
             }
         }
     }
 
-    for (idx, tile) in world.tiles.iter_mut().enumerate() {
-        tile.fire_intensity = next_fire[idx];
+    // Pass 5: Write back fire_intensity and update active_fire_chunks
+    for cy in 0..ch {
+        let y0 = cy * CHUNK_SIZE;
+        let y1 = (y0 + CHUNK_SIZE).min(h);
+        for cx in 0..cw {
+            let ci = cy * cw + cx;
+            if !proc_chunks[ci] {
+                continue;
+            }
+            let x0 = cx * CHUNK_SIZE;
+            let x1 = (x0 + CHUNK_SIZE).min(w);
+            let mut still_burning = false;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let idx = y * w + x;
+                    world.tiles[idx].fire_intensity = next_fire[idx];
+                    if next_fire[idx] > 0 {
+                        still_burning = true;
+                    }
+                }
+            }
+            world.active_fire_chunks[ci] = still_burning;
+        }
     }
 
     if world.tick > 0 && world.tick % FIRE_DAMAGE_INTERVAL == 0 {
@@ -333,4 +438,5 @@ pub fn update_fire(world: &mut World) {
 
     world.scratch.next_fire = next_fire;
     world.scratch.fire_stations = stations;
+    world.scratch.next_active_chunks = proc_chunks;
 }

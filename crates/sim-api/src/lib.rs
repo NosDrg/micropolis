@@ -177,8 +177,6 @@ impl Session {
         let mut unpowered_zones = 0usize;
         let mut unwatered_zones = 0usize;
         let mut congested_roads = 0usize;
-        let mut land_sum = 0u64;
-        let mut poll_sum = 0u64;
         let mut flooded_tiles = 0usize;
         let mut burning_tiles = 0usize;
         let mut park_count = 0usize;
@@ -189,9 +187,11 @@ impl Session {
         let mut hydro_dam_count = 0usize;
         let mut bridge_count = 0usize;
 
+        let cn = self.world.coarse.pollution.len().max(1) as u64;
+        let land_sum: u64 = self.world.coarse.land_value.iter().map(|&v| v as u64).sum();
+        let poll_sum: u64 = self.world.coarse.pollution.iter().map(|&v| v as u64).sum();
+
         for t in &self.world.tiles {
-            land_sum += t.land_value as u64;
-            poll_sum += t.pollution as u64;
             if t.water_depth >= 10 {
                 flooded_tiles += 1;
             }
@@ -249,7 +249,6 @@ impl Session {
             }
         }
 
-        let n = self.world.tiles.len().max(1) as u64;
         CitySummary {
             tick: self.world.tick,
             funds: self.world.funds,
@@ -258,8 +257,8 @@ impl Session {
             unpowered_zones,
             unwatered_zones,
             congested_roads,
-            avg_land_value: (land_sum / n) as u8,
-            avg_pollution: (poll_sum / n) as u8,
+            avg_land_value: (land_sum / cn) as u8,
+            avg_pollution: (poll_sum / cn) as u8,
             season: self.world.season,
             temperature: self.world.temperature,
             rain_intensity: self.world.rain_intensity,

@@ -100,6 +100,9 @@ impl World {
                             let idx = (y + dy) * self.width + (x + dx);
                             self.tiles[idx].kind = kind;
                             self.tiles[idx].building_id = None;
+                            if kind == TileKind::Water {
+                                self.mark_hydro_chunk_active(x + dx, y + dy);
+                            }
                         }
                     }
                     return Ok(());
@@ -127,6 +130,9 @@ impl World {
                         let idx = (y + dy) * self.width + (x + dx);
                         self.tiles[idx].kind = kind;
                         self.tiles[idx].building_id = Some(id);
+                        if matches!(kind, TileKind::HydroDam | TileKind::Bridge) {
+                            self.mark_hydro_chunk_active(x + dx, y + dy);
+                        }
                     }
                 }
                 Ok(())

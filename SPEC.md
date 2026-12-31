@@ -12,7 +12,10 @@
 
 ## Core Data Structures (`sim-core` — v3 Phase 1, 1 tile = 1m)
 - `TileKind` (`#[default] Empty`): `Empty`, `Water`, `Road`, `Avenue`, `Highway`, `Bridge`, `PowerLine`, `PowerPlant`, `HydroDam`, `WaterPump`, `WaterTower`, `FireHydrant`, `ZoneR`, `ZoneC`, `ZoneI`, `Park`, `FireStation`, `School`.
-- `Tile` (compact): `kind: TileKind`, `elevation: u8`, `building_id: Option<u32>`, `powered: bool`, `watered: bool`, `pollution: u8`, `land_value: u8`, `traffic: u8`, `water_depth: u16`, `voltage: u8`, `water_pressure: u8`, `fire_intensity: u8`, `soil_moisture: u8` (`0..=100`), `congestion: u8` (`0..=200`).
+- `Tile` (compact): `kind: TileKind`, `elevation: u8`, `building_id: Option<u32>`, `powered: bool`, `watered: bool`, `traffic: u8`, `water_depth: u16`, `voltage: u8`, `water_pressure: u8`, `fire_intensity: u8`, `soil_moisture: u8` (`0..=100`), `congestion: u8` (`0..=200`).
+- `CoarseGrid` (`CHUNK_SIZE = 8`, `coarse_w = width.div_ceil(8)`, `coarse_h = height.div_ceil(8)`): stores `pollution: Vec<u8>` and `land_value: Vec<u8>` (default `50`), accessed via `World::coarse_idx`, `pollution_at`, `land_value_at`. `update_environment` runs entirely on `CoarseGrid`.
+- Active Chunks (`active_hydro_chunks`, `active_fire_chunks`, length `coarse_w * coarse_h`): `hydrology` and `fire` only process active chunks (+1-chunk halo for cross-border flow/spread), early-exit when none are active, and clear flags once dry/extinguished.
+- Scale-Aware Terrain (`terrain.rs`): pure integer bilinear interpolation (no `f32`) with `river_half_width = (width.min(height) / 64).clamp(2, 12)` and monotonically non-increasing river elevation from highland to outlet (`0`).
 - `Building` (`building.rs`): `id: u32`, `kind: TileKind`, `x: usize`, `y: usize`, `w: u16`, `h: u16`, `floors: u8`, `powered: bool`, `watered: bool`, `water_storage: u8`, `hydro_output: u32`. Stored in `World::buildings: Vec<Building>` with `next_building_id: u32`.
 - Footprint validation (`validate_footprint`, 1 tile = 1m):
   - Fixed: `FireHydrant` (`1x1`, f=1), `WaterTower` (`4x4`, f=1), `WaterPump` (`6x6`, f=1), `PowerPlant` (`12x12`, f=1).

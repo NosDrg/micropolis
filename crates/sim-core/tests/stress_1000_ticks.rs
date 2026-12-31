@@ -242,7 +242,7 @@ fn stress_test_1000_ticks_stability_and_budget() {
         assert_eq!(ta.water_depth, tb.water_depth);
         assert_eq!(ta.voltage, tb.voltage);
         assert_eq!(ta.water_pressure, tb.water_pressure);
-        assert_eq!(ta.pollution, tb.pollution);
-        assert_eq!(ta.land_value, tb.land_value);
     }
+    assert_eq!(w.coarse.pollution, wb.coarse.pollution);
+    assert_eq!(w.coarse.land_value, wb.coarse.land_value);
 }

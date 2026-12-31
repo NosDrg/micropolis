@@ -549,179 +549,224 @@ pub fn update_water(world: &mut World) {
 
 pub fn update_environment(world: &mut World) {
     let (w, h) = (world.width, world.height);
-    for tile in &mut world.tiles {
-        tile.pollution = 0;
-    }
+    let (cw, ch) = (world.coarse.width, world.coarse.height);
+    let cn = cw * ch;
 
-    let emitters: Vec<(usize, usize, u32)> = (0..h)
-        .flat_map(|y| (0..w).map(move |x| (x, y)))
-        .filter_map(|(x, y)| {
-            let t = world.tiles[y * w + x];
-            let mut emit = match t.kind {
-                TileKind::PowerPlant => 20,
-                TileKind::ZoneI => 12,
-                _ => 0,
-            };
-            if t.fire_intensity > 0 {
-                emit += 30;
+    world.coarse.pollution.fill(0);
+
+    let mut coarse_emit = std::mem::take(&mut world.scratch.coarse_emit);
+    coarse_emit.clear();
+    coarse_emit.resize(cn, 0);
+
+    // 1. Building emissions (PowerPlant, ZoneI) + congested road buildings
+    for b in &world.buildings {
+        match b.kind {
+            TileKind::PowerPlant => {
+                let cx = (b.x + (b.w as usize) / 2) / crate::world::CHUNK_SIZE;
+                let cy = (b.y + (b.h as usize) / 2) / crate::world::CHUNK_SIZE;
+                coarse_emit[cy * cw + cx] = coarse_emit[cy * cw + cx].saturating_add(40);
             }
-            (emit > 0).then_some((x, y, emit))
-        })
-        .collect();
-
-    for y in 0..h {
-        for x in 0..w {
-            let idx = y * w + x;
-            let t = world.tiles[idx];
-            if matches!(
-                t.kind,
-                TileKind::Road | TileKind::Avenue | TileKind::Highway | TileKind::Bridge
-            ) {
-                if t.traffic > 15 {
-                    world.tiles[idx].pollution = world.tiles[idx].pollution.saturating_add(5);
-                    for (nx, ny) in neighbors(w, h, x, y) {
-                        let ni = ny * w + nx;
-                        world.tiles[ni].pollution = world.tiles[ni].pollution.saturating_add(5);
+            TileKind::ZoneI => {
+                let cx = (b.x + (b.w as usize) / 2) / crate::world::CHUNK_SIZE;
+                let cy = (b.y + (b.h as usize) / 2) / crate::world::CHUNK_SIZE;
+                coarse_emit[cy * cw + cx] =
+                    coarse_emit[cy * cw + cx].saturating_add(24 + (b.floors as u32) * 2);
+            }
+            TileKind::Road | TileKind::Avenue | TileKind::Highway | TileKind::Bridge => {
+                for dy in (0..(b.h as usize)).step_by(4) {
+                    for dx in (0..(b.w as usize)).step_by(4) {
+                        let tx = b.x + dx;
+                        let ty = b.y + dy;
+                        let t = world.tiles[ty * w + tx];
+                        if t.traffic > 15 || t.congestion >= 80 {
+                            let ci = world.coarse_idx(tx, ty);
+                            coarse_emit[ci] = coarse_emit[ci].saturating_add(8);
+                        }
                     }
                 }
-                if t.congestion >= 80 {
-                    world.tiles[idx].pollution = world.tiles[idx].pollution.saturating_add(10);
+            }
+            _ => {}
+        }
+    }
+
+    // 2. Burning chunks (only scan active fire chunks)
+    for cy in 0..ch {
+        for cx in 0..cw {
+            let ci = cy * cw + cx;
+            if !world.active_fire_chunks[ci] {
+                continue;
+            }
+            let y0 = cy * crate::world::CHUNK_SIZE;
+            let y1 = (y0 + crate::world::CHUNK_SIZE).min(h);
+            let x0 = cx * crate::world::CHUNK_SIZE;
+            let x1 = (x0 + crate::world::CHUNK_SIZE).min(w);
+            'fire_check: for y in y0..y1 {
+                for x in x0..x1 {
+                    if world.tiles[y * w + x].fire_intensity > 0 {
+                        coarse_emit[ci] = coarse_emit[ci].saturating_add(30);
+                        break 'fire_check;
+                    }
                 }
             }
         }
     }
 
+    // 3. Wind-skewed integer diffusion on CoarseGrid
     let (wx, wy) = (world.wind.0 as isize, world.wind.1 as isize);
-    for (sx, sy, base_emit) in emitters {
-        for dy in -6isize..=6 {
-            for dx in -6isize..=6 {
-                let dist = dx.abs() + dy.abs();
-                if dist > 6 {
-                    continue;
-                }
-                let tx = sx as isize + dx;
-                let ty = sy as isize + dy;
-                if tx < 0 || ty < 0 || (tx as usize) >= w || (ty as usize) >= h {
-                    continue;
-                }
-                let dot = (dx * wx + dy * wy).clamp(-dist, dist);
-                let eff_dist_2x = (dist * 2 - dot) as u32;
-                if eff_dist_2x <= 8 {
-                    let idx = ty as usize * w + tx as usize;
-                    let add = (base_emit * (9 - eff_dist_2x) / 9).min(u8::MAX as u32) as u8;
-                    world.tiles[idx].pollution = world.tiles[idx].pollution.saturating_add(add);
+    for sy in 0..ch {
+        for sx in 0..cw {
+            let base_emit = coarse_emit[sy * cw + sx];
+            if base_emit == 0 {
+                continue;
+            }
+            for dy in -3isize..=3 {
+                for dx in -3isize..=3 {
+                    let dist = dx.abs() + dy.abs();
+                    if dist > 3 {
+                        continue;
+                    }
+                    let tx = sx as isize + dx;
+                    let ty = sy as isize + dy;
+                    if tx < 0 || ty < 0 || (tx as usize) >= cw || (ty as usize) >= ch {
+                        continue;
+                    }
+                    let dot = (dx * wx + dy * wy).clamp(-dist, dist);
+                    let eff_dist_2x = (dist * 2 - dot) as u32;
+                    if eff_dist_2x <= 4 {
+                        let ci = ty as usize * cw + tx as usize;
+                        let add = (base_emit * (5 - eff_dist_2x) / 5).min(u8::MAX as u32) as u8;
+                        world.coarse.pollution[ci] =
+                            world.coarse.pollution[ci].saturating_add(add);
+                    }
                 }
             }
         }
     }
 
-    let mut min_water_dist = std::mem::take(&mut world.scratch.min_water_dist);
-    min_water_dist.clear();
-    min_water_dist.resize(w * h, u8::MAX);
-    let mut park_bonus = std::mem::take(&mut world.scratch.park_bonus);
-    park_bonus.clear();
-    park_bonus.resize(w * h, 0);
-    let mut school_bonus = std::mem::take(&mut world.scratch.school_bonus);
-    school_bonus.clear();
-    school_bonus.resize(w * h, 0);
+    // 4. Land value on CoarseGrid (Water, Park, School minus Pollution)
+    let mut coarse_water_dist = std::mem::take(&mut world.scratch.coarse_water_dist);
+    coarse_water_dist.clear();
+    coarse_water_dist.resize(cn, u8::MAX);
+    let mut coarse_park_bonus = std::mem::take(&mut world.scratch.coarse_park_bonus);
+    coarse_park_bonus.clear();
+    coarse_park_bonus.resize(cn, 0);
+    let mut coarse_school_bonus = std::mem::take(&mut world.scratch.coarse_school_bonus);
+    coarse_school_bonus.clear();
+    coarse_school_bonus.resize(cn, 0);
 
-    for y in 0..h {
-        for x in 0..w {
-            let t = world.tiles[y * w + x];
-            match t.kind {
-                TileKind::Water => {
-                    for dy in -3isize..=3 {
-                        for dx in -3isize..=3 {
-                            let d = (dx.abs() + dy.abs()) as u8;
-                            if d == 0 || d > 3 {
-                                continue;
-                            }
-                            let tx = x as isize + dx;
-                            let ty = y as isize + dy;
-                            if tx >= 0 && ty >= 0 && (tx as usize) < w && (ty as usize) < h {
-                                let idx = ty as usize * w + tx as usize;
-                                if d < min_water_dist[idx] {
-                                    min_water_dist[idx] = d;
-                                }
+    // Sample water presence per coarse chunk (stride 4 for O(N/16) speed on 1024x1024)
+    for cy in 0..ch {
+        let y0 = cy * crate::world::CHUNK_SIZE;
+        let y1 = (y0 + crate::world::CHUNK_SIZE).min(h);
+        for cx in 0..cw {
+            let x0 = cx * crate::world::CHUNK_SIZE;
+            let x1 = (x0 + crate::world::CHUNK_SIZE).min(w);
+            let mut has_water = false;
+            'wchk: for y in (y0..y1).step_by(4) {
+                for x in (x0..x1).step_by(4) {
+                    if world.tiles[y * w + x].kind == TileKind::Water {
+                        has_water = true;
+                        break 'wchk;
+                    }
+                }
+            }
+            if has_water {
+                for dy in -2isize..=2 {
+                    for dx in -2isize..=2 {
+                        let d = (dx.abs() + dy.abs()) as u8;
+                        if d > 2 {
+                            continue;
+                        }
+                        let tx = cx as isize + dx;
+                        let ty = cy as isize + dy;
+                        if tx >= 0 && ty >= 0 && (tx as usize) < cw && (ty as usize) < ch {
+                            let ci = ty as usize * cw + tx as usize;
+                            let wd = d.max(1);
+                            if wd < coarse_water_dist[ci] {
+                                coarse_water_dist[ci] = wd;
                             }
                         }
                     }
                 }
-                TileKind::Park => {
-                    for dy in -3isize..=3 {
-                        for dx in -3isize..=3 {
-                            let d = dx.abs() + dy.abs();
-                            if d > 3 {
-                                continue;
-                            }
-                            let tx = x as isize + dx;
-                            let ty = y as isize + dy;
-                            if tx >= 0 && ty >= 0 && (tx as usize) < w && (ty as usize) < h {
-                                let idx = ty as usize * w + tx as usize;
-                                if d <= 2 {
-                                    let sub = match d {
-                                        0 => 12,
-                                        1 => 6,
-                                        _ => 2,
-                                    };
-                                    world.tiles[idx].pollution =
-                                        world.tiles[idx].pollution.saturating_sub(sub);
-                                }
-                                if d >= 1 {
-                                    park_bonus[idx] += match d {
-                                        1 => 15,
-                                        2 => 8,
-                                        _ => 4,
-                                    };
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => {}
             }
         }
     }
 
     for b in &world.buildings {
-        if b.kind == TileKind::School
-            && b.powered
-            && b.watered
-            && is_building_unflooded_and_unburned(world, b, crate::hydrology::POWER_FLOOD_THRESHOLD)
-        {
-            let cx = b.x + (b.w as usize) / 2;
-            let cy = b.y + (b.h as usize) / 2;
-            for dy in -5isize..=5 {
-                for dx in -5isize..=5 {
-                    let d = dx.abs() + dy.abs();
-                    if d == 0 || d > 5 {
-                        continue;
-                    }
-                    let tx = cx as isize + dx;
-                    let ty = cy as isize + dy;
-                    if tx >= 0 && ty >= 0 && (tx as usize) < w && (ty as usize) < h {
-                        let idx = ty as usize * w + tx as usize;
-                        school_bonus[idx] += if d <= 2 { 15 } else { 8 };
+        match b.kind {
+            TileKind::Park => {
+                let pcx = (b.x + (b.w as usize) / 2) / crate::world::CHUNK_SIZE;
+                let pcy = (b.y + (b.h as usize) / 2) / crate::world::CHUNK_SIZE;
+                let rad = (1 + (b.area() / 256).min(3)) as isize;
+                for dy in -rad..=rad {
+                    for dx in -rad..=rad {
+                        let d = dx.abs() + dy.abs();
+                        if d > rad {
+                            continue;
+                        }
+                        let tx = pcx as isize + dx;
+                        let ty = pcy as isize + dy;
+                        if tx >= 0 && ty >= 0 && (tx as usize) < cw && (ty as usize) < ch {
+                            let ci = ty as usize * cw + tx as usize;
+                            if d <= 1 {
+                                let sub = if d == 0 { 12 } else { 6 };
+                                world.coarse.pollution[ci] =
+                                    world.coarse.pollution[ci].saturating_sub(sub);
+                            }
+                            coarse_park_bonus[ci] += match d {
+                                0 => 20,
+                                1 => 12,
+                                _ => 6,
+                            };
+                        }
                     }
                 }
             }
+            TileKind::School
+                if b.powered
+                    && b.watered
+                    && is_building_unflooded_and_unburned(
+                        world,
+                        b,
+                        crate::hydrology::POWER_FLOOD_THRESHOLD,
+                    ) =>
+            {
+                let scx = (b.x + (b.w as usize) / 2) / crate::world::CHUNK_SIZE;
+                let scy = (b.y + (b.h as usize) / 2) / crate::world::CHUNK_SIZE;
+                for dy in -2isize..=2 {
+                    for dx in -2isize..=2 {
+                        let d = dx.abs() + dy.abs();
+                        if d > 2 {
+                            continue;
+                        }
+                        let tx = scx as isize + dx;
+                        let ty = scy as isize + dy;
+                        if tx >= 0 && ty >= 0 && (tx as usize) < cw && (ty as usize) < ch {
+                            let ci = ty as usize * cw + tx as usize;
+                            coarse_school_bonus[ci] += if d <= 1 { 15 } else { 8 };
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
-    for idx in 0..(w * h) {
+    for ci in 0..cn {
         let mut val = BASE_LAND_VALUE as i32;
-        let wd = min_water_dist[idx];
-        if wd <= 3 {
-            val += 30 / wd as i32;
+        let wd = coarse_water_dist[ci];
+        if wd <= 2 {
+            val += 24 / wd as i32;
         }
-        val += park_bonus[idx] + school_bonus[idx];
-        val -= world.tiles[idx].pollution as i32;
-        world.tiles[idx].land_value = val.clamp(0, 255) as u8;
+        val += coarse_park_bonus[ci] + coarse_school_bonus[ci];
+        val -= world.coarse.pollution[ci] as i32;
+        world.coarse.land_value[ci] = val.clamp(0, 255) as u8;
     }
 
-    world.scratch.min_water_dist = min_water_dist;
-    world.scratch.park_bonus = park_bonus;
-    world.scratch.school_bonus = school_bonus;
+    world.scratch.coarse_emit = coarse_emit;
+    world.scratch.coarse_water_dist = coarse_water_dist;
+    world.scratch.coarse_park_bonus = coarse_park_bonus;
+    world.scratch.coarse_school_bonus = coarse_school_bonus;
 }
 
 fn recompute_population_and_demand(world: &mut World) {
@@ -880,26 +925,24 @@ pub fn update_zones_and_economy(world: &mut World) {
                         watered_res += res;
                     }
                     let mut safe = true;
-                    let mut lv_sum: u64 = 0;
-                    let mut pol_sum: u64 = 0;
-                    for dy in 0..(b.h as usize) {
+                    'safe_chk: for dy in 0..(b.h as usize) {
                         for dx in 0..(b.w as usize) {
                             let t = world.tiles[(b.y + dy) * w + (b.x + dx)];
                             if t.fire_intensity > 0
                                 || t.water_depth >= crate::hydrology::ZONE_FLOOD_THRESHOLD
                             {
                                 safe = false;
+                                break 'safe_chk;
                             }
-                            lv_sum += t.land_value as u64;
-                            pol_sum += t.pollution as u64;
                         }
                     }
                     if safe {
                         safe_res += res;
                     }
-                    let area = b.area() as u64;
-                    lv_weighted += (lv_sum / area) * (res as u64);
-                    pol_weighted += (pol_sum / area) * (res as u64);
+                    let cx = b.x + (b.w as usize) / 2;
+                    let cy = b.y + (b.h as usize) / 2;
+                    lv_weighted += (world.land_value_at(cx, cy) as u64) * (res as u64);
+                    pol_weighted += (world.pollution_at(cx, cy) as u64) * (res as u64);
                 }
             }
 

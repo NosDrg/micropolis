@@ -17,7 +17,7 @@ pub use command::Command;
 pub use tile::{Tile, TileKind};
 pub use traffic::Commuter;
 pub use weather::Season;
-pub use world::{SaveFile, World, SAVE_VERSION};
+pub use world::{CoarseGrid, SaveFile, World, CHUNK_SIZE, SAVE_VERSION};
 
 #[cfg(test)]
 mod tests {
@@ -438,5 +438,131 @@ mod tests {
         let mut v_old: serde_json::Value = serde_json::from_str(&json).unwrap();
         v_old["version"] = serde_json::json!(2);
         assert!(World::from_json(&v_old.to_string()).is_err());
+    }
+
+    #[test]
+    fn coarse_grid_pollution_and_park_land_value() {
+        let mut w = World::new(64, 64, 101);
+        w.set_wind(1, 0);
+        w.apply_command(Command::Build {
+            x: 16,
+            y: 16,
+            w: 12,
+            h: 12,
+            floors: 1,
+            kind: TileKind::PowerPlant,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 48,
+            y: 48,
+            w: 8,
+            h: 8,
+            floors: 1,
+            kind: TileKind::Park,
+        })
+        .unwrap();
+        systems::update_environment(&mut w);
+
+        // Downwind of PowerPlant (x=32, y=16) has higher pollution than upwind (x=0, y=16)
+        assert!(w.pollution_at(32, 16) > 0);
+        assert!(w.pollution_at(32, 16) > w.pollution_at(0, 16));
+
+        // Park raises land_value locally above BASE_LAND_VALUE
+        assert!(w.land_value_at(48, 48) > systems::BASE_LAND_VALUE);
+    }
+
+    #[test]
+    fn active_chunks_cross_boundary_and_clear_when_done() {
+        // 1) Fire spreads across chunk boundary x=7 -> x=8 and clears when extinguished
+        let mut wf = World::new(32, 16, 102);
+        wf.apply_command(Command::Build {
+            x: 4,
+            y: 0,
+            w: 8,
+            h: 8,
+            floors: 2,
+            kind: TileKind::ZoneR,
+        })
+        .unwrap();
+        wf.set_wind(1, 0);
+        wf.ignite(7, 4, 60).unwrap();
+        assert!(wf.active_fire_chunks[wf.coarse_idx(7, 4)]);
+        assert!(!wf.active_fire_chunks[wf.coarse_idx(8, 4)]);
+
+        fire::update_fire(&mut wf);
+        assert!(wf.get_tile(8, 4).unwrap().fire_intensity > 0);
+        assert!(wf.active_fire_chunks[wf.coarse_idx(8, 4)]);
+
+        // Heavy rain extinguishes fire and clears active fire chunks
+        wf.rain_intensity = 5;
+        for _ in 0..10 {
+            fire::update_fire(&mut wf);
+        }
+        assert!(wf.active_fire_chunks.iter().all(|&a| !a));
+
+        // 2) Water flows across chunk boundary x=7 -> x=8 and drains/dries to clear active hydro chunks
+        let mut wh = World::new(32, 16, 103);
+        for t in &mut wh.tiles {
+            t.elevation = 4;
+        }
+        wh.set_elevation(7, 4, 3).unwrap();
+        wh.set_elevation(8, 4, 1).unwrap();
+        wh.set_tile(
+            7,
+            4,
+            Tile {
+                kind: TileKind::Empty,
+                elevation: 3,
+                water_depth: 12,
+                ..Tile::default()
+            },
+        )
+        .unwrap();
+        assert!(wh.active_hydro_chunks[wh.coarse_idx(7, 4)]);
+        assert!(!wh.active_hydro_chunks[wh.coarse_idx(8, 4)]);
+
+        hydrology::update_hydrology(&mut wh);
+        assert!(wh.get_tile(8, 4).unwrap().water_depth > 0);
+        assert!(wh.active_hydro_chunks[wh.coarse_idx(8, 4)]);
+
+        // Step dry with warm temp until all water absorbs & dries
+        wh.set_temperature(35);
+        for _ in 0..40 {
+            hydrology::update_hydrology(&mut wh);
+        }
+        assert!(wh.active_hydro_chunks.iter().all(|&a| !a));
+    }
+
+    #[test]
+    fn large_map_terrain_wide_sloped_river_and_1024_sanity() {
+        // 256x256: river_half_width = (256/64).clamp(2, 12) = 4 => >= 9 tiles wide
+        let w256 = World::with_terrain(256, 256, 42);
+        let mut min_col_water = usize::MAX;
+        let mut prev_elev = u8::MAX;
+        for x in 0..256 {
+            let mut col_water = 0usize;
+            let mut col_elev = None;
+            for y in 0..256 {
+                let t = w256.get_tile(x, y).unwrap();
+                if t.kind == TileKind::Water {
+                    col_water += 1;
+                    col_elev = Some(t.elevation);
+                }
+            }
+            min_col_water = min_col_water.min(col_water);
+            let e = col_elev.expect("river must be continuous across all x");
+            assert!(e <= prev_elev, "river elevation must be non-increasing");
+            prev_elev = e;
+        }
+        assert!(min_col_water >= 8, "expected river >= 8 tiles wide, got {min_col_water}");
+        assert_eq!(prev_elev, 0, "river outlet must reach elevation 0");
+
+        // 1024x1024 fast sanity check: terrain generation + 1 dry tick
+        let mut w1024 = World::with_terrain(1024, 1024, 42);
+        assert_eq!(w1024.coarse.width, 128);
+        assert_eq!(w1024.coarse.height, 128);
+        w1024.step(1);
+        assert_eq!(w1024.tick, 1);
     }
 }

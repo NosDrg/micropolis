@@ -11,6 +11,29 @@ use crate::weather::Season;
 
 pub const MAX_DEBT: i64 = 10_000;
 pub const SAVE_VERSION: u32 = 3;
+pub const CHUNK_SIZE: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoarseGrid {
+    pub width: usize,
+    pub height: usize,
+    pub pollution: Vec<u8>,
+    pub land_value: Vec<u8>,
+}
+
+impl CoarseGrid {
+    pub fn new(world_w: usize, world_h: usize) -> Self {
+        let width = world_w.div_ceil(CHUNK_SIZE).max(1);
+        let height = world_h.div_ceil(CHUNK_SIZE).max(1);
+        let n = width * height;
+        Self {
+            width,
+            height,
+            pollution: vec![0; n],
+            land_value: vec![crate::systems::BASE_LAND_VALUE; n],
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 pub struct SaveFile<T> {
@@ -33,9 +56,11 @@ pub(crate) struct ScratchBuffers {
     pub queue: VecDeque<usize>,
     pub finalized: Vec<bool>,
     pub active_pumps: Vec<usize>,
-    pub min_water_dist: Vec<u8>,
-    pub park_bonus: Vec<i32>,
-    pub school_bonus: Vec<i32>,
+    pub coarse_emit: Vec<u32>,
+    pub coarse_water_dist: Vec<u8>,
+    pub coarse_park_bonus: Vec<i32>,
+    pub coarse_school_bonus: Vec<i32>,
+    pub next_active_chunks: Vec<bool>,
     pub astar_stamp: u32,
     pub astar_seen: Vec<u32>,
     pub astar_g: Vec<u32>,
@@ -48,6 +73,9 @@ pub struct World {
     pub width: usize,
     pub height: usize,
     pub tiles: Vec<Tile>,
+    pub coarse: CoarseGrid,
+    pub active_hydro_chunks: Vec<bool>,
+    pub active_fire_chunks: Vec<bool>,
     pub buildings: Vec<Building>,
     pub(crate) next_building_id: u32,
     pub tick: u64,
@@ -76,10 +104,15 @@ pub struct World {
 
 impl World {
     pub fn new(w: usize, h: usize, seed: u64) -> Self {
+        let coarse = CoarseGrid::new(w, h);
+        let cn = coarse.width * coarse.height;
         Self {
             width: w,
             height: h,
             tiles: vec![Tile::default(); w * h],
+            coarse,
+            active_hydro_chunks: vec![false; cn],
+            active_fire_chunks: vec![false; cn],
             buildings: Vec::new(),
             next_building_id: 1,
             tick: 0,
@@ -121,6 +154,37 @@ impl World {
         (x < self.width && y < self.height).then(|| y * self.width + x)
     }
 
+    #[inline]
+    pub fn coarse_idx(&self, x: usize, y: usize) -> usize {
+        (y / CHUNK_SIZE) * self.coarse.width + (x / CHUNK_SIZE)
+    }
+
+    #[inline]
+    pub fn pollution_at(&self, x: usize, y: usize) -> u8 {
+        self.coarse.pollution[self.coarse_idx(x, y)]
+    }
+
+    #[inline]
+    pub fn land_value_at(&self, x: usize, y: usize) -> u8 {
+        self.coarse.land_value[self.coarse_idx(x, y)]
+    }
+
+    #[inline]
+    pub fn mark_hydro_chunk_active(&mut self, x: usize, y: usize) {
+        if x < self.width && y < self.height {
+            let ci = self.coarse_idx(x, y);
+            self.active_hydro_chunks[ci] = true;
+        }
+    }
+
+    #[inline]
+    pub fn mark_fire_chunk_active(&mut self, x: usize, y: usize) {
+        if x < self.width && y < self.height {
+            let ci = self.coarse_idx(x, y);
+            self.active_fire_chunks[ci] = true;
+        }
+    }
+
     pub fn get_tile(&self, x: usize, y: usize) -> Option<&Tile> {
         self.index(x, y).map(|i| &self.tiles[i])
     }
@@ -130,6 +194,12 @@ impl World {
             .index(x, y)
             .ok_or_else(|| format!("out of bounds: ({x}, {y})"))?;
         self.tiles[i] = tile;
+        if tile.water_depth > 0 || tile.soil_moisture > 0 {
+            self.mark_hydro_chunk_active(x, y);
+        }
+        if tile.fire_intensity > 0 {
+            self.mark_fire_chunk_active(x, y);
+        }
         Ok(())
     }
 
@@ -167,6 +237,9 @@ impl World {
             .ok_or_else(|| format!("out of bounds: ({x}, {y})"))?;
         if crate::fire::is_tile_flammable(&self.tiles[i], self.temperature) {
             self.tiles[i].fire_intensity = intensity.min(100);
+            if intensity > 0 {
+                self.mark_fire_chunk_active(x, y);
+            }
         }
         Ok(())
     }

@@ -30,8 +30,6 @@ pub struct Tile {
     pub building_id: Option<u32>,
     pub powered: bool,
     pub watered: bool,
-    pub pollution: u8,
-    pub land_value: u8,
     pub traffic: u8,
     pub water_depth: u16,
     pub voltage: u8,
