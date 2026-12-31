@@ -171,6 +171,20 @@
   .spark-svg { width: 100%; height: 36px; display: block; background: #0d1117; border-radius: 4px; }
 
   /* Status hint & Toast */
+  #minimap-wrap {
+    position: fixed; bottom: 44px; left: 12px; z-index: 20;
+    border-radius: 10px; padding: 6px; display: flex; flex-direction: column; gap: 4px;
+  }
+  #minimap-hdr {
+    display: flex; justify-content: space-between; align-items: center;
+    font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.5px; color: #8b949e;
+  }
+  #minimap-hdr button { padding: 1px 6px; font-size: 10px; }
+  #minimap {
+    width: 176px; height: 176px; display: block; border-radius: 6px;
+    border: 1px solid #30363d; cursor: crosshair; background: #0d1117;
+  }
+  #minimap-wrap.collapsed #minimap { display: none; }
   #status-bar {
     position: fixed; bottom: 14px; left: 12px; z-index: 15;
     border-radius: 6px; padding: 5px 9px; font-size: 10px; color: #8b949e;
@@ -321,6 +335,14 @@
     </nav>
   </div>
 
+  <div id="minimap-wrap" class="hud-panel">
+    <div id="minimap-hdr">
+      <span>Minimap</span>
+      <button id="minimap-toggle" onclick="toggleMinimap()">−</button>
+    </div>
+    <canvas id="minimap" width="176" height="176"></canvas>
+  </div>
+
   <div id="status-bar" class="hud-panel">WASD/Arrows: pan · Scroll: zoom · Space: pause · 1–6: tools · Esc: inspect</div>
   <div id="toast" class="hud-panel"></div>
 
@@ -341,6 +363,30 @@ const FIXED_SIZES = {
 const MAX_FLOORS = {
   ZoneR: 30, ZoneC: 30, ZoneI: 30, School: 4, FireStation: 4, Hospital: 4
 };
+
+const UNIT_COSTS = {
+  Empty: 0, Water: 0, PowerLine: 1, Road: 2, Park: 2, Avenue: 4,
+  WaterTower: 5, ZoneR: 5, ZoneC: 5, ZoneI: 5, Highway: 6, GarbageFacility: 7,
+  WaterPump: 8, School: 8, FireStation: 8, Bridge: 10, PowerPlant: 10,
+  Hospital: 10, HydroDam: 12, FireHydrant: 15
+};
+
+function estimateBuildCost(kind, w, h, floors) {
+  const area = w * h;
+  const base = (UNIT_COSTS[kind] || 0) * area * floors;
+  const surcharge = floors > 5 ? (floors - 5) * area * 2 : 0;
+  return base + surcharge;
+}
+
+function getCoverageSpec(kind, w, h, floors) {
+  if (kind === 'Hospital') return { radius: 16 + Math.floor(Math.max(w, h) / 2) + floors * 4, color: '#ff6b9d' };
+  if (kind === 'School') return { radius: 24, color: '#bc8cff' };
+  if (kind === 'FireStation') return { radius: 12, color: '#ff4d4f' };
+  if (kind === 'FireHydrant') return { radius: 8, color: '#ff7b72' };
+  if (kind === 'Park') return { radius: (1 + Math.min(3, Math.floor((w * h) / 256))) * 8, color: '#3fb950' };
+  if (kind === 'WaterTower') return { radius: 16, color: '#38bdf8' };
+  return null;
+}
 
 const CATEGORIES = {
   roads: {
@@ -400,6 +446,86 @@ const keysDown = new Set();
 
 const canvas = document.getElementById('map');
 const ctx = canvas.getContext('2d');
+const miniCanvas = document.getElementById('minimap');
+const miniCtx = miniCanvas.getContext('2d');
+const miniTerrainCanvas = document.createElement('canvas');
+miniTerrainCanvas.width = 176;
+miniTerrainCanvas.height = 176;
+let miniDragging = false;
+
+function toggleMinimap() {
+  const wrap = document.getElementById('minimap-wrap');
+  const btn = document.getElementById('minimap-toggle');
+  const collapsed = wrap.classList.toggle('collapsed');
+  btn.textContent = collapsed ? '+' : '−';
+  if (!collapsed) renderMinimap();
+}
+
+function buildMinimapTerrain() {
+  if (!terrain) return;
+  const mctx = miniTerrainCanvas.getContext('2d');
+  const mw = miniTerrainCanvas.width, mh = miniTerrainCanvas.height;
+  const sx = mw / terrain.width, sy = mh / terrain.height;
+  mctx.clearRect(0, 0, mw, mh);
+  const cs = terrain.chunk_size;
+  for (let cy = 0; cy < terrain.coarse_h; cy++) {
+    for (let cx = 0; cx < terrain.coarse_w; cx++) {
+      const e = terrain.elevations[cy * terrain.coarse_w + cx];
+      const shade = 24 + e * 9;
+      mctx.fillStyle = `rgb(${shade}, ${shade + 8}, ${shade + 4})`;
+      mctx.fillRect(cx * cs * sx, cy * cs * sy, Math.ceil(cs * sx), Math.ceil(cs * sy));
+    }
+  }
+  mctx.fillStyle = '#1d4ed8';
+  for (const [y, x0, x1] of terrain.water_runs) {
+    mctx.fillRect(x0 * sx, y * sy, Math.max(1, (x1 - x0) * sx), Math.max(1, sy));
+  }
+}
+
+function renderMinimap() {
+  const wrap = document.getElementById('minimap-wrap');
+  if (!terrain || !snapshot || wrap.classList.contains('collapsed')) return;
+  const mw = miniCanvas.width, mh = miniCanvas.height;
+  const sx = mw / terrain.width, sy = mh / terrain.height;
+  miniCtx.clearRect(0, 0, mw, mh);
+  miniCtx.drawImage(miniTerrainCanvas, 0, 0);
+
+  for (const b of snapshot.buildings) {
+    miniCtx.fillStyle = COLORS[b.kind] || '#c9d1d9';
+    miniCtx.fillRect(b.x * sx, b.y * sy, Math.max(1.5, b.w * sx), Math.max(1.5, b.h * sy));
+  }
+
+  // Viewport rectangle
+  const vx = (-camX / zoom) * sx;
+  const vy = (-camY / zoom) * sy;
+  const vw = (viewW / zoom) * sx;
+  const vh = (viewH / zoom) * sy;
+  miniCtx.strokeStyle = '#38bdf8';
+  miniCtx.lineWidth = 1.5;
+  miniCtx.strokeRect(vx, vy, vw, vh);
+}
+
+function jumpCameraFromMinimap(e) {
+  if (!terrain) return;
+  const rect = miniCanvas.getBoundingClientRect();
+  const mx = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
+  const my = Math.max(0, Math.min(rect.height, e.clientY - rect.top));
+  const wx = (mx / rect.width) * terrain.width;
+  const wy = (my / rect.height) * terrain.height;
+  camX = viewW / 2 - wx * zoom;
+  camY = viewH / 2 - wy * zoom;
+  render();
+}
+
+miniCanvas.addEventListener('mousedown', e => {
+  if (e.button !== 0) return;
+  miniDragging = true;
+  jumpCameraFromMinimap(e);
+});
+window.addEventListener('mousemove', e => {
+  if (miniDragging) jumpCameraFromMinimap(e);
+});
+window.addEventListener('mouseup', () => { miniDragging = false; });
 
 function showToast(msg, type = 'ok') {
   const el = document.getElementById('toast');
@@ -735,6 +861,7 @@ async function init() {
   resize();
   toggleDrawer(true);
   terrain = await (await fetch('/api/terrain')).json();
+  buildMinimapTerrain();
   const data = await (await fetch('/api/snapshot')).json();
   snapshot = data.snapshot; summary = data.summary;
   recordMetrics(summary);
@@ -840,6 +967,7 @@ async function handleLoadFile(input) {
     const data = await res.json();
     if (!res.ok || !data.ok) { showToast(data.error || 'Failed to load save file', 'err'); return; }
     terrain = await (await fetch('/api/terrain')).json();
+    buildMinimapTerrain();
     snapshot = data.snapshot; summary = data.summary;
     selectedId = null; selectedDiag = null;
     prevFunds = null; lastFundsDelta = 0; metricHistory = [];
@@ -1089,6 +1217,49 @@ function render() {
       ctx.textBaseline = 'middle';
       ctx.fillText(b.floors + 'F', b.x + b.w / 2, b.y + b.h / 2);
     }
+
+    // 4a. On-Canvas Roof Alert Icons (skip roads/parks/powerlines)
+    if (!['Road','Avenue','Highway','Bridge','Park','PowerLine','Water','Empty'].includes(b.kind)) {
+      const alerts = [];
+      const reqPower = ['ZoneR','ZoneC','ZoneI','School','FireStation','Hospital','WaterPump','WaterTower','GarbageFacility'].includes(b.kind);
+      const reqWater = ['ZoneR','ZoneC','ZoneI','School','FireStation','Hospital','FireHydrant'].includes(b.kind);
+      if (reqPower && !b.powered) alerts.push({ icon: '⚡', bg: '#d97706', border: '#f85149' });
+      if (reqWater && !b.watered) alerts.push({ icon: '💧', bg: '#2563eb', border: '#f85149' });
+      if (b.damage > 0) alerts.push({ icon: '🔧', bg: '#c2410c', border: '#fb923c' });
+
+      if (alerts.length > 0) {
+        const sw = b.w * zoom, sh = b.h * zoom;
+        if (sw >= 14 && sh >= 14) {
+          const r = Math.min(7, Math.max(4.5, Math.min(sw, sh) * 0.22)) / zoom;
+          const gap = r * 2.25;
+          const startX = b.x + b.w / 2 - ((alerts.length - 1) * gap) / 2;
+          const cy = b.y + r * 1.35;
+          for (let ai = 0; ai < alerts.length; ai++) {
+            const a = alerts[ai];
+            const cx = startX + ai * gap;
+            ctx.beginPath();
+            ctx.arc(cx, cy, r, 0, Math.PI * 2);
+            ctx.fillStyle = a.bg;
+            ctx.fill();
+            ctx.strokeStyle = a.border;
+            ctx.lineWidth = Math.max(0.3, 1 / zoom);
+            ctx.stroke();
+            ctx.fillStyle = '#ffffff';
+            ctx.font = `${r * 1.25}px sans-serif`;
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(a.icon, cx, cy + r * 0.05);
+          }
+        } else {
+          // Tiny corner dot when zoomed far out
+          const dr = Math.max(1.2, 2.2 / zoom);
+          ctx.beginPath();
+          ctx.arc(b.x + b.w - dr * 0.6, b.y + dr * 0.6, dr, 0, Math.PI * 2);
+          ctx.fillStyle = alerts[0].border;
+          ctx.fill();
+        }
+      }
+    }
   }
 
   // 4b. Sparse Traffic Overlay
@@ -1099,24 +1270,67 @@ function render() {
     }
   }
 
-  // 5. Ghost Preview
+  // 4c. Service Coverage Radius Preview (Inspect selected building)
+  if (mode === 'inspect' && selectedId) {
+    const sb = snapshot.buildings.find(x => x.id === selectedId);
+    if (sb) {
+      const cov = getCoverageSpec(sb.kind, sb.w, sb.h, sb.floors);
+      if (cov) drawCoverageCircle(sb.x + sb.w / 2, sb.y + sb.h / 2, cov.radius, cov.color);
+    }
+  }
+
+  // 5. Ghost Preview + Coverage Radius + Live Build Cost Pill
   ghostRect = computeGhost();
   if (ghostRect) {
-    const valid = !ghostRect.err;
+    const estCost = estimateBuildCost(ghostRect.kind, ghostRect.w, ghostRect.h, ghostRect.floors);
+    const canAfford = !summary || estCost <= summary.funds;
+    const valid = !ghostRect.err && canAfford;
+
+    const cov = getCoverageSpec(ghostRect.kind, ghostRect.w, ghostRect.h, ghostRect.floors);
+    if (cov) drawCoverageCircle(ghostRect.x + ghostRect.w / 2, ghostRect.y + ghostRect.h / 2, cov.radius, cov.color);
+
     ctx.fillStyle = valid ? 'rgba(63, 185, 80, 0.35)' : 'rgba(248, 81, 73, 0.38)';
     ctx.fillRect(ghostRect.x, ghostRect.y, ghostRect.w, ghostRect.h);
     ctx.strokeStyle = valid ? '#3fb950' : '#f85149';
     ctx.lineWidth = Math.max(0.5, 1.5 / zoom);
     ctx.strokeRect(ghostRect.x, ghostRect.y, ghostRect.w, ghostRect.h);
 
-    ctx.fillStyle = '#ffffff';
-    ctx.font = `bold ${Math.max(3, 11 / zoom)}px sans-serif`;
+    // Floating cost & dimension pill in screen-proportional size above ghost
+    const dimLabel = `${ghostRect.w}×${ghostRect.h}` + (ghostRect.floors > 1 ? ` ${ghostRect.floors}F` : '');
+    const costLabel = `-$${estCost.toLocaleString()}` + (canAfford ? '' : ' (Insufficient funds)');
+    const pillText = `${dimLabel} · ${costLabel}`;
+    const fontSize = 11 / zoom;
+    ctx.font = `bold ${fontSize}px sans-serif`;
+    const tw = ctx.measureText(pillText).width;
+    const padX = 6 / zoom, padY = 4 / zoom;
+    const pw = tw + padX * 2, ph = fontSize + padY * 2;
+    const px = ghostRect.x + ghostRect.w / 2 - pw / 2;
+    const py = ghostRect.y - ph - 4 / zoom;
+    ctx.fillStyle = valid ? 'rgba(13, 17, 23, 0.92)' : 'rgba(127, 29, 29, 0.94)';
+    ctx.fillRect(px, py, pw, ph);
+    ctx.strokeStyle = valid ? '#3fb950' : '#f85149';
+    ctx.lineWidth = 1 / zoom;
+    ctx.strokeRect(px, py, pw, ph);
+    ctx.fillStyle = valid ? '#e6edf3' : '#fecaca';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    const label = `${ghostRect.w}×${ghostRect.h}` + (ghostRect.floors > 1 ? ` ${ghostRect.floors}F` : '');
-    ctx.fillText(label, ghostRect.x + ghostRect.w / 2, ghostRect.y + ghostRect.h / 2);
+    ctx.fillText(pillText, px + pw / 2, py + ph / 2);
   }
 
+  ctx.restore();
+  renderMinimap();
+}
+
+function drawCoverageCircle(cx, cy, radius, color) {
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+  ctx.fillStyle = color + '24';
+  ctx.fill();
+  ctx.setLineDash([5 / zoom, 4 / zoom]);
+  ctx.strokeStyle = color;
+  ctx.lineWidth = Math.max(0.5, 1.5 / zoom);
+  ctx.stroke();
   ctx.restore();
 }
 
@@ -1143,6 +1357,11 @@ canvas.addEventListener('mousedown', e => {
     if (FIXED_SIZES[activeBuildKind]) {
       const g = computeGhost();
       if (g && !g.err) {
+        const est = estimateBuildCost(g.kind, g.w, g.h, 1);
+        if (summary && est > summary.funds) {
+          showToast(`Insufficient funds (need $${est.toLocaleString()})`, 'err');
+          return;
+        }
         postCommand({ Build: { x: g.x, y: g.y, w: g.w, h: g.h, floors: 1, kind: g.kind } }, `Built ${g.kind}`);
       } else if (g && g.err) {
         showToast(g.err, 'err');
@@ -1191,6 +1410,12 @@ window.addEventListener('mouseup', e => {
     const g = computeGhost();
     drawing = false; dragStartTile = null;
     if (g && !g.err) {
+      const est = estimateBuildCost(g.kind, g.w, g.h, g.floors);
+      if (summary && est > summary.funds) {
+        showToast(`Insufficient funds (need $${est.toLocaleString()})`, 'err');
+        render();
+        return;
+      }
       postCommand(
         { Build: { x: g.x, y: g.y, w: g.w, h: g.h, floors: g.floors, kind: g.kind } },
         `Built ${g.kind} (${g.w}×${g.h}m)`
