@@ -199,6 +199,7 @@ pub fn update_power(world: &mut World) {
     }
     for b in &mut world.buildings {
         b.powered = false;
+        b.power_ratio = 0;
     }
 
     let (w, h) = (world.width, world.height);
@@ -282,184 +283,156 @@ pub fn update_power(world: &mut World) {
             continue;
         }
         plants.sort_unstable();
-        let mut tripped = vec![false; plants.len()];
 
-        loop {
-            for &idx in &comp_tiles {
-                best_voltage[idx] = 0;
-                source_plant[idx] = None;
-            }
+        for &idx in &comp_tiles {
+            best_voltage[idx] = 0;
+            source_plant[idx] = None;
+        }
 
-            for b in power_buckets.iter_mut().skip(MIN_VOLTAGE as usize) {
-                b.clear();
-            }
-            world.scratch.dial_stamp = world.scratch.dial_stamp.wrapping_add(1);
-            if world.scratch.dial_stamp == 0 {
-                dial_finalized.fill(0);
-                world.scratch.dial_stamp = 1;
-            }
-            let d_stamp = world.scratch.dial_stamp;
+        for b in power_buckets.iter_mut().skip(MIN_VOLTAGE as usize) {
+            b.clear();
+        }
+        world.scratch.dial_stamp = world.scratch.dial_stamp.wrapping_add(1);
+        if world.scratch.dial_stamp == 0 {
+            dial_finalized.fill(0);
+            world.scratch.dial_stamp = 1;
+        }
+        let d_stamp = world.scratch.dial_stamp;
 
-            for (slot, &bidx) in plants.iter().enumerate() {
-                if !tripped[slot] {
-                    let b = &world.buildings[bidx];
-                    for dy in 0..(b.h as usize) {
-                        for dx in 0..(b.w as usize) {
-                            let p_idx = (b.y + dy) * w + (b.x + dx);
-                            best_voltage[p_idx] = 100;
-                            source_plant[p_idx] = Some(slot);
-                            power_buckets[100].push((p_idx, slot));
-                        }
-                    }
+        let mut total_supply: u64 = 0;
+        for (slot, &bidx) in plants.iter().enumerate() {
+            let b = &world.buildings[bidx];
+            let cap = if b.kind == TileKind::HydroDam {
+                b.scale_by_health(b.hydro_output)
+            } else {
+                b.scale_by_health(PLANT_CAPACITY)
+            };
+            total_supply = total_supply.saturating_add(cap as u64);
+            for dy in 0..(b.h as usize) {
+                for dx in 0..(b.w as usize) {
+                    let p_idx = (b.y + dy) * w + (b.x + dx);
+                    best_voltage[p_idx] = 100;
+                    source_plant[p_idx] = Some(slot);
+                    power_buckets[100].push((p_idx, slot));
                 }
             }
+        }
 
-            for v in (MIN_VOLTAGE as usize..=100).rev() {
-                let mut cur = 0usize;
-                while cur < power_buckets[v].len() {
-                    let (tile_idx, plant_slot) = power_buckets[v][cur];
-                    cur += 1;
-                    if dial_finalized[tile_idx] == d_stamp
-                        || best_voltage[tile_idx] != v as u8
-                        || source_plant[tile_idx] != Some(plant_slot)
-                    {
-                        continue;
-                    }
-                    dial_finalized[tile_idx] = d_stamp;
-
-                    let cur_bid = world.tiles[tile_idx].building_id;
-                    let (x, y) = (tile_idx % w, tile_idx / w);
-                    for (nx, ny) in neighbors(w, h, x, y) {
-                        let ni = ny * w + nx;
-                        let nt = world.tiles[ni];
-                        if !is_power_conductive(nt.kind) {
-                            continue;
-                        }
-                        let drop = if cur_bid.is_some() && cur_bid == nt.building_id {
-                            0
-                        } else {
-                            match nt.kind {
-                                TileKind::PowerLine | TileKind::PowerPlant | TileKind::HydroDam => {
-                                    DROP_LINE
-                                }
-                                _ => DROP_ZONE,
-                            }
-                        };
-                        let nv = (v as u8).saturating_sub(drop);
-                        if nv < MIN_VOLTAGE {
-                            continue;
-                        }
-                        let better = nv > best_voltage[ni]
-                            || (nv == best_voltage[ni]
-                                && source_plant[ni].is_none_or(|s| plant_slot < s));
-                        if better {
-                            best_voltage[ni] = nv;
-                            source_plant[ni] = Some(plant_slot);
-                            power_buckets[nv as usize].push((ni, plant_slot));
-                        }
-                    }
+        for v in (MIN_VOLTAGE as usize..=100).rev() {
+            let mut cur = 0usize;
+            while cur < power_buckets[v].len() {
+                let (tile_idx, plant_slot) = power_buckets[v][cur];
+                cur += 1;
+                if dial_finalized[tile_idx] == d_stamp
+                    || best_voltage[tile_idx] != v as u8
+                    || source_plant[tile_idx] != Some(plant_slot)
+                {
+                    continue;
                 }
-            }
+                dial_finalized[tile_idx] = d_stamp;
 
-            // Compute building-level best voltage and assigned load (never double-counted per tile)
-            let mut resolved_max_tier: Option<u8> = None;
-            let mut assigned_load = vec![0u32; plants.len()];
-            for shed_stage in 0u8..=2 {
-                let max_tier = 3 - shed_stage;
-                assigned_load.fill(0);
-                for &bidx in &comp_buildings {
-                    let b = &world.buildings[bidx];
-                    if consumer_tier(b.kind) > max_tier {
+                let cur_bid = world.tiles[tile_idx].building_id;
+                let (x, y) = (tile_idx % w, tile_idx / w);
+                for (nx, ny) in neighbors(w, h, x, y) {
+                    let ni = ny * w + nx;
+                    let nt = world.tiles[ni];
+                    if !is_power_conductive(nt.kind) {
                         continue;
                     }
-                    let demand = building_power_demand(b, world.temperature);
-                    if demand == 0 {
-                        continue;
-                    }
-                    let mut best_v = 0u8;
-                    let mut best_slot: Option<usize> = None;
-                    for dy in 0..(b.h as usize) {
-                        for dx in 0..(b.w as usize) {
-                            let ti = (b.y + dy) * w + (b.x + dx);
-                            let v = best_voltage[ti];
-                            if v > best_v {
-                                best_v = v;
-                                best_slot = source_plant[ti];
-                            }
-                        }
-                    }
-                    if best_v >= MIN_VOLTAGE {
-                        if let Some(slot) = best_slot {
-                            assigned_load[slot] =
-                                assigned_load[slot].saturating_add(demand * 100 / (best_v as u32));
-                        }
-                    }
-                }
-                let overloaded = assigned_load.iter().enumerate().any(|(slot, &load)| {
-                    let pb = &world.buildings[plants[slot]];
-                    let cap = if pb.kind == TileKind::HydroDam {
-                        pb.scale_by_health(pb.hydro_output)
+                    let drop = if cur_bid.is_some() && cur_bid == nt.building_id {
+                        0
                     } else {
-                        pb.scale_by_health(PLANT_CAPACITY)
+                        match nt.kind {
+                            TileKind::PowerLine | TileKind::PowerPlant | TileKind::HydroDam => {
+                                DROP_LINE
+                            }
+                            _ => DROP_ZONE,
+                        }
                     };
-                    !tripped[slot] && load > cap
-                });
-                if !overloaded {
-                    resolved_max_tier = Some(max_tier);
-                    break;
-                }
-            }
-
-            if let Some(max_tier) = resolved_max_tier {
-                for &idx in &comp_tiles {
-                    if consumer_tier(world.tiles[idx].kind) > max_tier {
-                        world.tiles[idx].voltage = 0;
-                        world.tiles[idx].powered = false;
-                    } else {
-                        let v = best_voltage[idx];
-                        world.tiles[idx].voltage = v;
-                        world.tiles[idx].powered = v >= MIN_VOLTAGE;
-                        if v > 0 {
-                            dirty_power_tiles.push(idx);
-                        }
-                    }
-                }
-                for &bidx in &comp_buildings {
-                    let b = &mut world.buildings[bidx];
-                    if consumer_tier(b.kind) > max_tier {
-                        b.powered = false;
+                    let nv = (v as u8).saturating_sub(drop);
+                    if nv < MIN_VOLTAGE {
                         continue;
                     }
-                    let mut any_powered = false;
-                    'bp: for dy in 0..(b.h as usize) {
-                        for dx in 0..(b.w as usize) {
-                            if world.tiles[(b.y + dy) * w + (b.x + dx)].powered {
-                                any_powered = true;
-                                break 'bp;
-                            }
-                        }
+                    let better = nv > best_voltage[ni]
+                        || (nv == best_voltage[ni]
+                            && source_plant[ni].is_none_or(|s| plant_slot < s));
+                    if better {
+                        best_voltage[ni] = nv;
+                        source_plant[ni] = Some(plant_slot);
+                        power_buckets[nv as usize].push((ni, plant_slot));
                     }
-                    b.powered = any_powered;
                 }
-                break;
             }
+        }
 
-            let mut any_tripped = false;
-            for (slot, &load) in assigned_load.iter().enumerate() {
-                let pb = &world.buildings[plants[slot]];
-                let cap = if pb.kind == TileKind::HydroDam {
-                    pb.scale_by_health(pb.hydro_output)
-                } else {
-                    pb.scale_by_health(PLANT_CAPACITY)
-                };
-                if !tripped[slot] && load > cap {
-                    tripped[slot] = true;
-                    any_tripped = true;
+        // Compute per-tier load for partial degradation (Tier 1 > Tier 2 > Tier 3)
+        let mut tier_loads = [0u64; 4];
+        for &bidx in &comp_buildings {
+            let b = &world.buildings[bidx];
+            let tier = consumer_tier(b.kind) as usize;
+            if tier == 0 {
+                continue;
+            }
+            let demand = building_power_demand(b, world.temperature);
+            if demand == 0 {
+                continue;
+            }
+            let mut best_v = 0u8;
+            for dy in 0..(b.h as usize) {
+                for dx in 0..(b.w as usize) {
+                    let v = best_voltage[(b.y + dy) * w + (b.x + dx)];
+                    if v > best_v {
+                        best_v = v;
+                    }
                 }
             }
-            if !any_tripped {
-                break;
+            if best_v >= MIN_VOLTAGE {
+                tier_loads[tier] =
+                    tier_loads[tier].saturating_add((demand as u64) * 100 / (best_v as u64));
             }
+        }
+
+        let mut tier_ratios = [100u8; 4];
+        let mut rem_supply = total_supply;
+        for tier in 1..=3 {
+            let load = tier_loads[tier];
+            if load == 0 || rem_supply >= load {
+                tier_ratios[tier] = 100;
+                rem_supply = rem_supply.saturating_sub(load);
+            } else {
+                tier_ratios[tier] = ((rem_supply * 100) / load).min(100) as u8;
+                rem_supply = 0;
+            }
+        }
+
+        for &idx in &comp_tiles {
+            let v = best_voltage[idx];
+            let tier = consumer_tier(world.tiles[idx].kind) as usize;
+            let ratio = if v >= MIN_VOLTAGE { tier_ratios[tier] } else { 0 };
+            world.tiles[idx].voltage = if ratio > 0 { v } else { 0 };
+            world.tiles[idx].powered = ratio >= 50;
+            if v > 0 {
+                dirty_power_tiles.push(idx);
+            }
+        }
+        for &bidx in &comp_buildings {
+            let b = &mut world.buildings[bidx];
+            let mut best_v = 0u8;
+            for dy in 0..(b.h as usize) {
+                for dx in 0..(b.w as usize) {
+                    let v = best_voltage[(b.y + dy) * w + (b.x + dx)];
+                    if v > best_v {
+                        best_v = v;
+                    }
+                }
+            }
+            let tier = consumer_tier(b.kind) as usize;
+            b.power_ratio = if best_v >= MIN_VOLTAGE {
+                tier_ratios[tier]
+            } else {
+                0
+            };
+            b.powered = b.power_ratio >= 50;
         }
     }
 
@@ -534,6 +507,7 @@ pub fn update_water(world: &mut World) {
     }
     for b in &mut world.buildings {
         b.watered = false;
+        b.water_ratio = 0;
     }
 
     if active_pumps.is_empty() {
@@ -628,7 +602,7 @@ pub fn update_water(world: &mut World) {
         }
     }
 
-    // Building-level water check using min_water_pressure = 10 + floors * 2
+    // Building-level water check using min_water_pressure = 10 + floors * 2 with partial degradation
     for b in &mut world.buildings {
         let req = b.min_water_pressure();
         let mut max_p = 0u8;
@@ -640,7 +614,14 @@ pub fn update_water(world: &mut World) {
                 }
             }
         }
-        b.watered = max_p >= req;
+        b.water_ratio = if max_p >= req {
+            100
+        } else if max_p > 0 {
+            ((max_p as u32 * 100) / (req.max(1) as u32)).min(99) as u8
+        } else {
+            0
+        };
+        b.watered = b.water_ratio >= 50;
         for dy in 0..(b.h as usize) {
             for dx in 0..(b.w as usize) {
                 let ti = (b.y + dy) * w + (b.x + dx);
@@ -956,6 +937,68 @@ pub fn local_housing_affordability(land_value: u8, tax_rate: u8) -> u8 {
     local_housing_affordability_with_income(income, land_value)
 }
 
+fn compute_hospital_health_coverage(world: &World) -> u8 {
+    // Collect active hospitals with their patient_capacity and coverage radius
+    let mut hospitals: Vec<(u32, usize, usize, usize, u32, u32)> = Vec::new();
+    for b in &world.buildings {
+        if b.kind == TileKind::Hospital && b.effective_efficiency() >= 20 {
+            let cap = b.scale_by_efficiency(b.area() * (b.floors as u32) * 3);
+            if cap == 0 {
+                continue;
+            }
+            let cx = b.x + (b.w as usize) / 2;
+            let cy = b.y + (b.h as usize) / 2;
+            let rad = (hospital_radius(b) * (b.effective_efficiency() as usize)) / 100;
+            hospitals.push((b.id, cx, cy, rad, cap, 0));
+        }
+    }
+    if hospitals.is_empty() {
+        return 0;
+    }
+    hospitals.sort_unstable_by_key(|h| h.0);
+
+    // Assign each ZoneR to its nearest covering hospital (tie-broken by building_id)
+    let mut assignments: Vec<(u32, Option<usize>)> = Vec::new();
+    let mut total_res: u64 = 0;
+    for b in &world.buildings {
+        if b.kind == TileKind::ZoneR {
+            let res = b.scale_by_health((b.area() * b.floors as u32) / 2);
+            if res == 0 {
+                continue;
+            }
+            total_res += res as u64;
+            let rcx = b.x + (b.w as usize) / 2;
+            let rcy = b.y + (b.h as usize) / 2;
+            let mut best: Option<(usize, usize)> = None; // (dist, hospital_idx)
+            for (hi, &(_, hcx, hcy, rad, _, _)) in hospitals.iter().enumerate() {
+                let d = rcx.abs_diff(hcx) + rcy.abs_diff(hcy);
+                if d <= rad && best.is_none_or(|(bd, _)| d < bd) {
+                    best = Some((d, hi));
+                }
+            }
+            if let Some((_, hi)) = best {
+                hospitals[hi].5 = hospitals[hi].5.saturating_add(res);
+                assignments.push((res, Some(hi)));
+            } else {
+                assignments.push((res, None));
+            }
+        }
+    }
+    if total_res == 0 {
+        return 0;
+    }
+
+    let mut weighted_quality: u64 = 0;
+    for (res, assigned) in assignments {
+        if let Some(hi) = assigned {
+            let (_, _, _, _, cap, covered) = hospitals[hi];
+            let quality = ((cap as u64 * 100) / (covered.max(1) as u64)).min(100);
+            weighted_quality += (res as u64) * quality;
+        }
+    }
+    (weighted_quality / total_res).min(100) as u8
+}
+
 fn recompute_population_and_demand(world: &mut World) {
     let mut residents: u32 = 0;
     let mut c_jobs: u32 = 0;
@@ -965,7 +1008,6 @@ fn recompute_population_and_demand(world: &mut World) {
     let mut has_active_power = false;
     let mut has_active_water = false;
     let mut collection_capacity: u32 = 0;
-    let mut health_covered_res: u32 = 0;
 
     for b in &world.buildings {
         let floor_area = b.area() * (b.floors as u32);
@@ -973,27 +1015,22 @@ fn recompute_population_and_demand(world: &mut World) {
             TileKind::ZoneR => {
                 let res = b.scale_by_health(floor_area / 2);
                 residents = residents.saturating_add(res);
-                if res > 0 && is_zone_r_covered_by_hospital(world, b) {
-                    health_covered_res = health_covered_res.saturating_add(res);
-                }
             }
             TileKind::ZoneC => {
                 let cap = b.scale_by_health(floor_area / 3);
                 c_jobs = c_jobs.saturating_add(cap);
-                if b.powered && b.watered {
-                    active_c_jobs = active_c_jobs.saturating_add(cap);
-                }
+                let active_cap = b.scale_by_efficiency(floor_area / 3);
+                active_c_jobs = active_c_jobs.saturating_add(active_cap);
             }
             TileKind::ZoneI => {
                 let cap = b.scale_by_health(floor_area / 2);
                 i_jobs = i_jobs.saturating_add(cap);
-                if b.powered && b.watered {
-                    active_i_jobs = active_i_jobs.saturating_add(cap);
-                }
+                let active_cap = b.scale_by_efficiency(floor_area / 2);
+                active_i_jobs = active_i_jobs.saturating_add(active_cap);
             }
-            TileKind::GarbageFacility if b.powered => {
-                collection_capacity =
-                    collection_capacity.saturating_add(b.scale_by_health(b.area()));
+            TileKind::GarbageFacility if b.power_ratio >= 20 => {
+                let eff = ((b.power_ratio as u32) * b.effective_ratio()) / 100;
+                collection_capacity = collection_capacity.saturating_add((b.area() * eff) / 100);
             }
             TileKind::PowerPlant | TileKind::HydroDam if b.powered => {
                 has_active_power = true;
@@ -1008,12 +1045,23 @@ fn recompute_population_and_demand(world: &mut World) {
     let jobs = c_jobs.saturating_add(i_jobs);
     let jobs_available = active_c_jobs.saturating_add(active_i_jobs);
     let workforce = (residents * 60) / 100;
-    let employed = workforce.min(jobs_available);
+    let employed = if world.tick < crate::traffic::TRAFFIC_INTERVAL {
+        workforce.min(jobs_available)
+    } else {
+        world.reachable_employed.min(workforce).min(jobs_available)
+    };
     let unemployed = workforce.saturating_sub(employed);
     let unemployment_rate = if workforce == 0 {
         0
     } else {
         ((unemployed * 100) / workforce) as u8
+    };
+    let job_accessibility = if workforce == 0 {
+        100
+    } else if world.tick < crate::traffic::TRAFFIC_INTERVAL {
+        ((employed * 100) / workforce).min(100) as u8
+    } else {
+        ((world.reachable_employed * 100) / workforce).min(100) as u8
     };
 
     let income_idx = city_income_index(workforce, employed, world.tax_rate);
@@ -1034,11 +1082,7 @@ fn recompute_population_and_demand(world: &mut World) {
         (aff_sum / zone_r_count).min(100) as u8
     };
 
-    let health_coverage = if residents == 0 {
-        0
-    } else {
-        ((health_covered_res as u64 * 100) / residents as u64).min(100) as u8
-    };
+    let health_coverage = compute_hospital_health_coverage(world);
     let waste_generated = if residents == 0 { 0 } else { (residents + 9) / 10 };
     let garbage_coverage = if waste_generated == 0 {
         100
@@ -1081,6 +1125,7 @@ fn recompute_population_and_demand(world: &mut World) {
     world.jobs = jobs;
     world.jobs_available = jobs_available;
     world.employed = employed;
+    world.job_accessibility = job_accessibility;
     world.unemployed = unemployed;
     world.unemployment_rate = unemployment_rate;
     world.housing_affordability = housing_affordability;
@@ -1111,16 +1156,12 @@ fn compute_per_tick_budget(world: &World) -> (i64, i64) {
                 }
             }
             TileKind::ZoneC => {
-                if b.powered && b.watered {
-                    let jobs = b.scale_by_health(floor_area / 3) as i64;
-                    tax_c += (jobs * rate * 15) / 70;
-                }
+                let jobs = b.scale_by_efficiency(floor_area / 3) as i64;
+                tax_c += (jobs * rate * 15) / 70;
             }
             TileKind::ZoneI => {
-                if b.powered && b.watered {
-                    let jobs = b.scale_by_health(floor_area / 2) as i64;
-                    tax_i += (jobs * rate * 12) / 70;
-                }
+                let jobs = b.scale_by_efficiency(floor_area / 2) as i64;
+                tax_i += (jobs * rate * 12) / 70;
             }
             TileKind::Road | TileKind::Park => upkeep += 1,
             TileKind::Avenue => upkeep += 2,
@@ -1178,14 +1219,15 @@ pub fn update_zones_and_economy(world: &mut World) {
 
         for idx in 0..world.buildings.len() {
             let b = &world.buildings[idx];
-            if !b.powered || !b.watered {
+            let eff = b.effective_efficiency();
+            if eff < 20 {
                 continue;
             }
             let max_f = crate::building::max_floors(b.kind);
             if b.floors >= max_f {
                 continue;
             }
-            let chance: i32 = match b.kind {
+            let base_chance: i32 = match b.kind {
                 TileKind::ZoneR => {
                     if r_demand <= 0 || happiness < 35 {
                         continue;
@@ -1219,7 +1261,8 @@ pub fn update_zones_and_economy(world: &mut World) {
                 _ => continue,
             };
 
-            if world.rng.gen_range(0..100) < (chance as u32) {
+            let chance = (base_chance * (eff as i32)) / 100;
+            if world.rng.gen_range(0..100) < (chance.max(0) as u32) {
                 world.buildings[idx].floors += 1;
                 grew_any = true;
             }

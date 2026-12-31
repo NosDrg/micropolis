@@ -2,6 +2,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::tile::TileKind;
 
+fn default_ratio_100() -> u8 {
+    100
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Building {
     pub id: u32,
@@ -13,6 +17,10 @@ pub struct Building {
     pub floors: u8,
     pub powered: bool,
     pub watered: bool,
+    #[serde(default = "default_ratio_100")]
+    pub power_ratio: u8,
+    #[serde(default = "default_ratio_100")]
+    pub water_ratio: u8,
     pub water_storage: u8,
     pub hydro_output: u32,
     #[serde(default)]
@@ -38,6 +46,21 @@ impl Building {
     #[inline]
     pub fn scale_by_health(&self, value: u32) -> u32 {
         (value.saturating_mul(self.effective_ratio())) / 100
+    }
+
+    #[inline]
+    pub fn effective_efficiency(&self) -> u32 {
+        ((self.power_ratio.min(self.water_ratio) as u32) * self.effective_ratio()) / 100
+    }
+
+    #[inline]
+    pub fn scale_by_efficiency(&self, value: u32) -> u32 {
+        let eff = self.effective_efficiency();
+        if eff < 20 {
+            0
+        } else {
+            (value.saturating_mul(eff)) / 100
+        }
     }
 }
 

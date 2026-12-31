@@ -356,10 +356,11 @@ pub fn update_traffic(world: &mut World) {
     // Assign homes to workplaces in deterministic building_id order with capacity-aware spillover
     let mut active_routes: Vec<(u32, (usize, usize), u32, u32, Vec<usize>)> =
         Vec::with_capacity(homes.len());
+    let mut reachable_employed: u32 = 0;
 
     if !workplaces.is_empty() {
         for (i, &(home_id, home_pos, residents, start_idx)) in homes.iter().enumerate() {
-            let commuters = ((residents * 60) / 100).max(1);
+            let commuters = (residents * 60) / 100;
 
             let can_reuse = pre_valid[i]
                 && route_cache.get(&home_id).is_some_and(|r| {
@@ -375,6 +376,7 @@ pub fn update_traffic(world: &mut World) {
                 if let Some(wp) = workplaces.get_mut(&dst_id) {
                     let take = commuters.min(wp.remaining_jobs);
                     wp.remaining_jobs -= take;
+                    reachable_employed = reachable_employed.saturating_add(take);
                 }
                 active_routes.push((home_id, home_pos, residents, dst_id, path));
                 continue;
@@ -407,6 +409,7 @@ pub fn update_traffic(world: &mut World) {
                 if let Some(wp) = workplaces.get_mut(&dst_id) {
                     let take = commuters.min(wp.remaining_jobs);
                     wp.remaining_jobs -= take;
+                    reachable_employed = reachable_employed.saturating_add(take);
                 }
                 route_cache.insert(
                     home_id,
@@ -425,6 +428,8 @@ pub fn update_traffic(world: &mut World) {
     } else {
         route_cache.clear();
     }
+
+    world.reachable_employed = reachable_employed;
 
     if active_routes.is_empty() {
         world.avg_congestion = 0;

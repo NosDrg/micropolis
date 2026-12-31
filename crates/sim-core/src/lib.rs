@@ -2225,4 +2225,318 @@ mod tests {
         assert_eq!(orig.coarse.pollution, reloaded.coarse.pollution);
         assert_eq!(orig.to_json().unwrap(), reloaded.to_json().unwrap());
     }
+
+    #[test]
+    fn partial_power_degradation_scales_output_proportionally() {
+        let mut w = World::new(64, 32, 701);
+        w.funds = 5_000_000;
+        // 1 PowerPlant = 20,000 capacity + WaterPump + Water
+        w.apply_command(Command::Build {
+            x: 0,
+            y: 0,
+            w: 12,
+            h: 12,
+            floors: 1,
+            kind: TileKind::PowerPlant,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 12,
+            y: 0,
+            w: 6,
+            h: 6,
+            floors: 1,
+            kind: TileKind::WaterPump,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 12,
+            y: 6,
+            w: 6,
+            h: 2,
+            floors: 1,
+            kind: TileKind::Water,
+        })
+        .unwrap();
+        // High-rise ZoneI (20x20, 15 floors): demand = 400*15*2 + 400*10*2 = 20,000;
+        // Place two ZoneI buildings so Tier 3 demand (~30,000) exceeds 20,000 supply (~150% demand)
+        w.apply_command(Command::Build {
+            x: 18,
+            y: 0,
+            w: 16,
+            h: 16,
+            floors: 14,
+            kind: TileKind::ZoneI,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 34,
+            y: 0,
+            w: 16,
+            h: 16,
+            floors: 14,
+            kind: TileKind::ZoneI,
+        })
+        .unwrap();
+
+        w.step(1);
+        let z1 = &w.buildings[2];
+        assert!(
+            z1.power_ratio > 0 && z1.power_ratio < 100,
+            "expected partial power_ratio in 1..99, got {}",
+            z1.power_ratio
+        );
+        assert!(
+            w.jobs_available > 0 && w.jobs_available < w.jobs,
+            "expected partial jobs_available ({}) < full jobs ({})",
+            w.jobs_available,
+            w.jobs
+        );
+        assert!(w.last_tax_income > 0);
+    }
+
+    #[test]
+    fn hospital_capacity_overload_and_second_hospital_recovery() {
+        let mut w = World::new(64, 32, 702);
+        w.funds = 5_000_000;
+        w.apply_command(Command::Build {
+            x: 0,
+            y: 0,
+            w: 12,
+            h: 12,
+            floors: 1,
+            kind: TileKind::PowerPlant,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 12,
+            y: 0,
+            w: 6,
+            h: 6,
+            floors: 1,
+            kind: TileKind::WaterPump,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 12,
+            y: 6,
+            w: 6,
+            h: 2,
+            floors: 1,
+            kind: TileKind::Water,
+        })
+        .unwrap();
+        // High-pop ZoneR cluster: two 10x10x6 buildings => 300 + 300 = 600 residents
+        w.apply_command(Command::Build {
+            x: 18,
+            y: 0,
+            w: 10,
+            h: 10,
+            floors: 6,
+            kind: TileKind::ZoneR,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 28,
+            y: 0,
+            w: 10,
+            h: 10,
+            floors: 6,
+            kind: TileKind::ZoneR,
+        })
+        .unwrap();
+        // 1 small Hospital (8x8x1 => 64 * 3 = 192 patient capacity < 600 residents)
+        w.apply_command(Command::Build {
+            x: 18,
+            y: 10,
+            w: 8,
+            h: 8,
+            floors: 1,
+            kind: TileKind::Hospital,
+        })
+        .unwrap();
+
+        w.step(1);
+        let overloaded_cov = w.health_coverage;
+        assert!(
+            overloaded_cov > 0 && overloaded_cov < 100,
+            "expected overloaded hospital health_coverage in 1..99, got {overloaded_cov}"
+        );
+
+        // Add a second larger Hospital (12x12x2 => 864 capacity)
+        w.apply_command(Command::Build {
+            x: 28,
+            y: 10,
+            w: 12,
+            h: 12,
+            floors: 2,
+            kind: TileKind::Hospital,
+        })
+        .unwrap();
+        w.step(1);
+        assert!(
+            w.health_coverage > overloaded_cov,
+            "expected second hospital to raise health_coverage ({} > {overloaded_cov})",
+            w.health_coverage
+        );
+    }
+
+    #[test]
+    fn disconnected_job_accessibility_requires_road_connection() {
+        let mut w = World::new(64, 32, 703);
+        w.funds = 2_000_000;
+        w.apply_command(Command::Build {
+            x: 0,
+            y: 0,
+            w: 12,
+            h: 12,
+            floors: 1,
+            kind: TileKind::PowerPlant,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 12,
+            y: 0,
+            w: 6,
+            h: 6,
+            floors: 1,
+            kind: TileKind::WaterPump,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 12,
+            y: 6,
+            w: 6,
+            h: 2,
+            floors: 1,
+            kind: TileKind::Water,
+        })
+        .unwrap();
+        // ZoneR and ZoneI powered & watered (contiguous) but NO road connecting them
+        w.apply_command(Command::Build {
+            x: 18,
+            y: 0,
+            w: 8,
+            h: 8,
+            floors: 2,
+            kind: TileKind::ZoneR,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 26,
+            y: 0,
+            w: 8,
+            h: 8,
+            floors: 2,
+            kind: TileKind::ZoneI,
+        })
+        .unwrap();
+
+        w.step(5);
+        assert!(w.jobs_available > 0);
+        assert_eq!(w.reachable_employed, 0);
+        assert_eq!(w.employed, 0);
+        assert_eq!(w.job_accessibility, 0);
+
+        // Connect them with a Road along y=8..12
+        w.apply_command(Command::Build {
+            x: 18,
+            y: 8,
+            w: 16,
+            h: 4,
+            floors: 1,
+            kind: TileKind::Road,
+        })
+        .unwrap();
+        w.step(5);
+        assert!(w.reachable_employed > 0);
+        assert!(w.employed > 0);
+        assert!(w.job_accessibility > 0);
+    }
+
+    #[test]
+    fn save_load_v3_determinism_utility_ratios_hospital_accessibility() {
+        let mut orig = World::new(64, 32, 704);
+        orig.funds = 2_000_000;
+        orig.apply_command(Command::Build {
+            x: 0,
+            y: 0,
+            w: 12,
+            h: 12,
+            floors: 1,
+            kind: TileKind::PowerPlant,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 12,
+            y: 0,
+            w: 6,
+            h: 6,
+            floors: 1,
+            kind: TileKind::WaterPump,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 12,
+            y: 6,
+            w: 6,
+            h: 2,
+            floors: 1,
+            kind: TileKind::Water,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 18,
+            y: 0,
+            w: 8,
+            h: 8,
+            floors: 3,
+            kind: TileKind::ZoneR,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 26,
+            y: 0,
+            w: 8,
+            h: 8,
+            floors: 2,
+            kind: TileKind::ZoneI,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 34,
+            y: 0,
+            w: 8,
+            h: 8,
+            floors: 1,
+            kind: TileKind::Hospital,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 18,
+            y: 8,
+            w: 16,
+            h: 4,
+            floors: 1,
+            kind: TileKind::Road,
+        })
+        .unwrap();
+
+        orig.step(10);
+        let saved = orig.to_json().unwrap();
+        assert!(saved.contains("\"version\":3"));
+        let mut reloaded = World::from_json(&saved).unwrap();
+
+        orig.step(30);
+        reloaded.step(30);
+
+        assert_eq!(orig.health_coverage, reloaded.health_coverage);
+        assert_eq!(orig.job_accessibility, reloaded.job_accessibility);
+        assert_eq!(orig.employed, reloaded.employed);
+        for (a, b) in orig.buildings.iter().zip(reloaded.buildings.iter()) {
+            assert_eq!(a.power_ratio, b.power_ratio);
+            assert_eq!(a.water_ratio, b.water_ratio);
+        }
+        assert_eq!(orig.to_json().unwrap(), reloaded.to_json().unwrap());
+    }
 }

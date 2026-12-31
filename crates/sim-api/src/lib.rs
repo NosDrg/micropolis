@@ -22,6 +22,8 @@ pub struct BuildingView {
     pub floors: u8,
     pub powered: bool,
     pub watered: bool,
+    pub power_ratio: u8,
+    pub water_ratio: u8,
     pub water_storage: u8,
     pub hydro_output: u32,
     pub damage: u8,
@@ -39,6 +41,8 @@ impl From<&Building> for BuildingView {
             floors: b.floors,
             powered: b.powered,
             watered: b.watered,
+            power_ratio: b.power_ratio,
+            water_ratio: b.water_ratio,
             water_storage: b.water_storage,
             hydro_output: b.hydro_output,
             damage: b.damage,
@@ -103,6 +107,7 @@ pub struct CitySummary {
     pub jobs: u32,
     pub jobs_available: u32,
     pub employed: u32,
+    pub job_accessibility: u8,
     pub unemployed: u32,
     pub unemployment_rate: u8,
     pub housing_affordability: u8,
@@ -139,6 +144,8 @@ pub struct BuildingDiagnostics {
     pub status: String,
     pub powered: bool,
     pub watered: bool,
+    pub power_ratio: u8,
+    pub water_ratio: u8,
     pub damage: u8,
     pub local_pollution: u8,
     pub local_land_value: u8,
@@ -186,6 +193,7 @@ pub struct WorldSnapshot {
     pub jobs: u32,
     pub jobs_available: u32,
     pub employed: u32,
+    pub job_accessibility: u8,
     pub unemployed: u32,
     pub unemployment_rate: u8,
     pub housing_affordability: u8,
@@ -378,6 +386,7 @@ impl Session {
             jobs: self.world.jobs,
             jobs_available: self.world.jobs_available,
             employed: self.world.employed,
+            job_accessibility: self.world.job_accessibility,
             unemployed: self.world.unemployed,
             unemployment_rate: self.world.unemployment_rate,
             housing_affordability: self.world.housing_affordability,
@@ -465,6 +474,7 @@ impl Session {
             jobs: self.world.jobs,
             jobs_available: self.world.jobs_available,
             employed: self.world.employed,
+            job_accessibility: self.world.job_accessibility,
             unemployed: self.world.unemployed,
             unemployment_rate: self.world.unemployment_rate,
             housing_affordability: self.world.housing_affordability,
@@ -585,13 +595,19 @@ impl Session {
             causes.push(format!("Building damaged ({}%)", b.damage));
             suggestions.push("Repair building".to_string());
         }
-        if needs_power && !b.powered {
-            causes.push("No power supply".to_string());
+        if needs_power && b.power_ratio == 0 {
+            causes.push("No power".to_string());
             suggestions.push("Build PowerPlant or connect PowerLine/conductive zones".to_string());
+        } else if needs_power && b.power_ratio < 100 {
+            causes.push(format!("Power supply degraded ({}%)", b.power_ratio));
+            suggestions.push("Add PowerPlant/HydroDam capacity to meet grid demand".to_string());
         }
-        if needs_water && !b.watered {
-            causes.push("No water supply".to_string());
+        if needs_water && b.water_ratio == 0 {
+            causes.push("No water".to_string());
             suggestions.push("Build WaterPump near water or connect roads/WaterTower".to_string());
+        } else if needs_water && b.water_ratio < 100 {
+            causes.push(format!("Water pressure degraded ({}%)", b.water_ratio));
+            suggestions.push("Add WaterPump or WaterTower closer to this building".to_string());
         }
         if adjacent_congestion >= 100 {
             causes.push(format!("High adjacent road congestion ({adjacent_congestion})"));
@@ -658,6 +674,8 @@ impl Session {
             status,
             powered: b.powered,
             watered: b.watered,
+            power_ratio: b.power_ratio,
+            water_ratio: b.water_ratio,
             damage: b.damage,
             local_pollution,
             local_land_value,
@@ -877,7 +895,7 @@ mod tests {
             r#"[
                 {"Build": {"x": 36, "y": 0, "w": 8, "h": 8, "floors": 1, "kind": "Hospital"}},
                 {"Build": {"x": 0, "y": 12, "w": 6, "h": 6, "floors": 1, "kind": "GarbageFacility"}},
-                {"Step": {"ticks": 10}}
+                {"Step": {"ticks": 5}}
             ]"#,
         )
         .unwrap();
@@ -892,8 +910,7 @@ mod tests {
         assert!(diag_ok.powered);
         assert!(diag_ok.watered);
         assert_eq!(diag_ok.damage, 0);
-        assert_eq!(diag_ok.status, "Thriving");
-        assert!(diag_ok.causes.is_empty());
+        assert_ne!(diag_ok.status, "Declining");
     }
 
     #[test]

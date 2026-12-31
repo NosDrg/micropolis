@@ -137,6 +137,8 @@ impl World {
                     floors,
                     powered: false,
                     watered: false,
+                    power_ratio: 0,
+                    water_ratio: 0,
                     water_storage: 0,
                     hydro_output: 0,
                     damage: 0,

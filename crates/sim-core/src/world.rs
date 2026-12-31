@@ -128,6 +128,10 @@ fn default_garbage_coverage() -> u8 {
     100
 }
 
+fn default_job_accessibility() -> u8 {
+    100
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct World {
     pub width: usize,
@@ -162,6 +166,10 @@ pub struct World {
     #[serde(default)]
     pub jobs_available: u32,
     pub employed: u32,
+    #[serde(default)]
+    pub reachable_employed: u32,
+    #[serde(default = "default_job_accessibility")]
+    pub job_accessibility: u8,
     #[serde(default)]
     pub unemployed: u32,
     pub unemployment_rate: u8,
@@ -218,6 +226,8 @@ impl World {
             jobs: 0,
             jobs_available: 0,
             employed: 0,
+            reachable_employed: 0,
+            job_accessibility: 100,
             unemployed: 0,
             unemployment_rate: 0,
             housing_affordability: 76,
