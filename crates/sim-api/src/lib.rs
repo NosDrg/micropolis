@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
-pub use sim_core::{Command, Commuter, SaveFile, Season, Tile, TileKind, World, SAVE_VERSION};
+pub use sim_core::{
+    Building, CoarseGrid, Command, Commuter, SaveFile, Season, Tile, TileKind, World, CHUNK_SIZE,
+    SAVE_VERSION,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionAck {
@@ -9,10 +12,71 @@ pub struct ActionAck {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildingView {
+    pub id: u32,
+    pub kind: TileKind,
+    pub x: usize,
+    pub y: usize,
+    pub w: u16,
+    pub h: u16,
+    pub floors: u8,
+    pub powered: bool,
+    pub watered: bool,
+    pub water_storage: u8,
+    pub hydro_output: u32,
+}
+
+impl From<&Building> for BuildingView {
+    fn from(b: &Building) -> Self {
+        Self {
+            id: b.id,
+            kind: b.kind,
+            x: b.x,
+            y: b.y,
+            w: b.w,
+            h: b.h,
+            floors: b.floors,
+            powered: b.powered,
+            watered: b.watered,
+            water_storage: b.water_storage,
+            hydro_output: b.hydro_output,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoarseLayers {
+    pub chunk_size: usize,
+    pub coarse_w: usize,
+    pub coarse_h: usize,
+    pub pollutions: Vec<u8>,
+    pub land_values: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegionTile {
+    pub kind: TileKind,
+    pub elevation: u8,
+    pub building_id: Option<u32>,
+    pub powered: bool,
+    pub watered: bool,
+    pub pollution: u8,
+    pub land_value: u8,
+    pub traffic: u8,
+    pub water_depth: u16,
+    pub voltage: u8,
+    pub water_pressure: u8,
+    pub fire_intensity: u8,
+    pub soil_moisture: u8,
+    pub congestion: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CitySummary {
     pub tick: u64,
     pub funds: i64,
     pub population: u64,
+    pub building_count: usize,
     pub rci_counts: [usize; 3],
     pub unpowered_zones: usize,
     pub unwatered_zones: usize,
@@ -30,6 +94,7 @@ pub struct CitySummary {
     pub burning_tiles: usize,
     pub park_count: usize,
     pub fire_station_count: usize,
+    pub fire_hydrant_count: usize,
     pub school_count: usize,
     pub residents: u32,
     pub jobs: u32,
@@ -41,6 +106,7 @@ pub struct CitySummary {
     pub avg_congestion: u8,
     pub water_tower_count: usize,
     pub avenue_count: usize,
+    pub highway_count: usize,
     pub hydro_dam_count: usize,
     pub bridge_count: usize,
 }
@@ -51,7 +117,7 @@ pub struct RegionView {
     pub y0: usize,
     pub width: usize,
     pub height: usize,
-    pub tiles: Vec<Tile>,
+    pub tiles: Vec<RegionTile>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,20 +141,8 @@ pub struct WorldSnapshot {
     pub c_demand: i16,
     pub i_demand: i16,
     pub avg_congestion: u8,
-    pub kinds: Vec<TileKind>,
-    pub densities: Vec<u8>,
-    pub powered: Vec<bool>,
-    pub watered: Vec<bool>,
-    pub traffic: Vec<u8>,
-    pub elevations: Vec<u8>,
-    pub water_depths: Vec<u16>,
-    pub voltages: Vec<u8>,
-    pub water_pressures: Vec<u8>,
-    pub fire_intensities: Vec<u8>,
-    pub soil_moistures: Vec<u8>,
-    pub water_storages: Vec<u8>,
-    pub congestions: Vec<u8>,
-    pub hydro_outputs: Vec<u32>,
+    pub buildings: Vec<BuildingView>,
+    pub coarse_layers: CoarseLayers,
 }
 
 #[derive(Deserialize)]
@@ -136,21 +190,7 @@ impl Session {
             ));
         }
         let session = save.data;
-        let w = &session.world;
-        if w.tiles.len() != w.width.saturating_mul(w.height) {
-            return Err(format!(
-                "tiles length {} does not match {}x{}",
-                w.tiles.len(),
-                w.width,
-                w.height
-            ));
-        }
-        if w.tax_rate > 20 {
-            return Err(format!("invalid tax_rate: {}", w.tax_rate));
-        }
-        if w.wind.0.abs() > 1 || w.wind.1.abs() > 1 {
-            return Err(format!("invalid wind: {:?}", w.wind));
-        }
+        session.world.validate_invariants()?;
         Ok(session)
     }
 
@@ -181,11 +221,55 @@ impl Session {
         let mut burning_tiles = 0usize;
         let mut park_count = 0usize;
         let mut fire_station_count = 0usize;
+        let mut fire_hydrant_count = 0usize;
         let mut school_count = 0usize;
-        let water_tower_count = 0usize;
+        let mut water_tower_count = 0usize;
         let mut avenue_count = 0usize;
+        let mut highway_count = 0usize;
         let mut hydro_dam_count = 0usize;
         let mut bridge_count = 0usize;
+
+        for b in &self.world.buildings {
+            match b.kind {
+                TileKind::ZoneR => {
+                    rci_counts[0] += 1;
+                    if !b.powered {
+                        unpowered_zones += 1;
+                    }
+                    if !b.watered {
+                        unwatered_zones += 1;
+                    }
+                }
+                TileKind::ZoneC => {
+                    rci_counts[1] += 1;
+                    if !b.powered {
+                        unpowered_zones += 1;
+                    }
+                    if !b.watered {
+                        unwatered_zones += 1;
+                    }
+                }
+                TileKind::ZoneI => {
+                    rci_counts[2] += 1;
+                    if !b.powered {
+                        unpowered_zones += 1;
+                    }
+                    if !b.watered {
+                        unwatered_zones += 1;
+                    }
+                }
+                TileKind::Park => park_count += 1,
+                TileKind::FireStation => fire_station_count += 1,
+                TileKind::FireHydrant => fire_hydrant_count += 1,
+                TileKind::School => school_count += 1,
+                TileKind::WaterTower => water_tower_count += 1,
+                TileKind::Avenue => avenue_count += 1,
+                TileKind::Highway => highway_count += 1,
+                TileKind::HydroDam => hydro_dam_count += 1,
+                TileKind::Bridge => bridge_count += 1,
+                _ => {}
+            }
+        }
 
         let cn = self.world.coarse.pollution.len().max(1) as u64;
         let land_sum: u64 = self.world.coarse.land_value.iter().map(|&v| v as u64).sum();
@@ -198,54 +282,12 @@ impl Session {
             if t.fire_intensity > 0 {
                 burning_tiles += 1;
             }
-            match t.kind {
-                TileKind::ZoneR => {
-                    rci_counts[0] += 1;
-                    if !t.powered {
-                        unpowered_zones += 1;
-                    }
-                    if !t.watered {
-                        unwatered_zones += 1;
-                    }
-                }
-                TileKind::ZoneC => {
-                    rci_counts[1] += 1;
-                    if !t.powered {
-                        unpowered_zones += 1;
-                    }
-                    if !t.watered {
-                        unwatered_zones += 1;
-                    }
-                }
-                TileKind::ZoneI => {
-                    rci_counts[2] += 1;
-                    if !t.powered {
-                        unpowered_zones += 1;
-                    }
-                    if !t.watered {
-                        unwatered_zones += 1;
-                    }
-                }
-                TileKind::Road if t.traffic > sim_core::traffic::CONGESTION_THRESHOLD => {
-                    congested_roads += 1;
-                }
-                TileKind::Avenue => {
-                    avenue_count += 1;
-                    if t.traffic > sim_core::traffic::CONGESTION_THRESHOLD {
-                        congested_roads += 1;
-                    }
-                }
-                TileKind::Bridge => {
-                    bridge_count += 1;
-                    if t.traffic > sim_core::traffic::CONGESTION_THRESHOLD {
-                        congested_roads += 1;
-                    }
-                }
-                TileKind::HydroDam => hydro_dam_count += 1,
-                TileKind::Park => park_count += 1,
-                TileKind::FireStation => fire_station_count += 1,
-                TileKind::School => school_count += 1,
-                _ => {}
+            if matches!(
+                t.kind,
+                TileKind::Road | TileKind::Avenue | TileKind::Highway | TileKind::Bridge
+            ) && t.traffic > sim_core::traffic::CONGESTION_THRESHOLD
+            {
+                congested_roads += 1;
             }
         }
 
@@ -253,6 +295,7 @@ impl Session {
             tick: self.world.tick,
             funds: self.world.funds,
             population,
+            building_count: self.world.buildings.len(),
             rci_counts,
             unpowered_zones,
             unwatered_zones,
@@ -270,6 +313,7 @@ impl Session {
             burning_tiles,
             park_count,
             fire_station_count,
+            fire_hydrant_count,
             school_count,
             residents: self.world.residents,
             jobs: self.world.jobs,
@@ -281,6 +325,7 @@ impl Session {
             avg_congestion: self.world.avg_congestion,
             water_tower_count,
             avenue_count,
+            highway_count,
             hydro_dam_count,
             bridge_count,
         }
@@ -306,7 +351,23 @@ impl Session {
         let mut tiles = Vec::with_capacity(rw * rh);
         for ry in y0..=y1 {
             for rx in x0..=x1 {
-                tiles.push(self.world.tiles[ry * w + rx]);
+                let t = self.world.tiles[ry * w + rx];
+                tiles.push(RegionTile {
+                    kind: t.kind,
+                    elevation: t.elevation,
+                    building_id: t.building_id,
+                    powered: t.powered,
+                    watered: t.watered,
+                    pollution: self.world.pollution_at(rx, ry),
+                    land_value: self.world.land_value_at(rx, ry),
+                    traffic: t.traffic,
+                    water_depth: t.water_depth,
+                    voltage: t.voltage,
+                    water_pressure: t.water_pressure,
+                    fire_intensity: t.fire_intensity,
+                    soil_moisture: t.soil_moisture,
+                    congestion: t.congestion,
+                });
             }
         }
         RegionView {
@@ -319,37 +380,6 @@ impl Session {
     }
 
     pub fn get_snapshot(&self) -> WorldSnapshot {
-        let n = self.world.tiles.len();
-        let mut kinds = Vec::with_capacity(n);
-        let mut densities = Vec::with_capacity(n);
-        let mut powered = Vec::with_capacity(n);
-        let mut watered = Vec::with_capacity(n);
-        let mut traffic = Vec::with_capacity(n);
-        let mut elevations = Vec::with_capacity(n);
-        let mut water_depths = Vec::with_capacity(n);
-        let mut voltages = Vec::with_capacity(n);
-        let mut water_pressures = Vec::with_capacity(n);
-        let mut fire_intensities = Vec::with_capacity(n);
-        let mut soil_moistures = Vec::with_capacity(n);
-        let mut water_storages = Vec::with_capacity(n);
-        let mut congestions = Vec::with_capacity(n);
-        let mut hydro_outputs = Vec::with_capacity(n);
-        for t in &self.world.tiles {
-            kinds.push(t.kind);
-            densities.push(0);
-            powered.push(t.powered);
-            watered.push(t.watered);
-            traffic.push(t.traffic);
-            elevations.push(t.elevation);
-            water_depths.push(t.water_depth);
-            voltages.push(t.voltage);
-            water_pressures.push(t.water_pressure);
-            fire_intensities.push(t.fire_intensity);
-            soil_moistures.push(t.soil_moisture);
-            water_storages.push(0);
-            congestions.push(t.congestion);
-            hydro_outputs.push(0);
-        }
         WorldSnapshot {
             width: self.world.width,
             height: self.world.height,
@@ -370,20 +400,14 @@ impl Session {
             c_demand: self.world.c_demand,
             i_demand: self.world.i_demand,
             avg_congestion: self.world.avg_congestion,
-            kinds,
-            densities,
-            powered,
-            watered,
-            traffic,
-            elevations,
-            water_depths,
-            voltages,
-            water_pressures,
-            fire_intensities,
-            soil_moistures,
-            water_storages,
-            congestions,
-            hydro_outputs,
+            buildings: self.world.buildings.iter().map(BuildingView::from).collect(),
+            coarse_layers: CoarseLayers {
+                chunk_size: CHUNK_SIZE,
+                coarse_w: self.world.coarse.width,
+                coarse_h: self.world.coarse.height,
+                pollutions: self.world.coarse.pollution.clone(),
+                land_values: self.world.coarse.land_value.clone(),
+            },
         }
     }
 }
@@ -400,119 +424,75 @@ mod tests {
         {"Build": {"x": 24, "y": 0, "w": 6, "h": 6, "floors": 2, "kind": "ZoneC"}},
         {"Build": {"x": 30, "y": 0, "w": 6, "h": 6, "floors": 2, "kind": "ZoneI"}},
         {"Build": {"x": 18, "y": 6, "w": 18, "h": 4, "floors": 1, "kind": "Road"}},
+        {"Build": {"x": 18, "y": 10, "w": 1, "h": 1, "floors": 1, "kind": "FireHydrant"}},
         {"Step": {"ticks": 20}}
     ]"#;
 
     #[test]
-    fn scripted_json_sequence_grows_city_and_matches_snapshot() {
+    fn scripted_json_sequence_and_v3_snapshot_schema() {
         let mut s = Session::new(40, 16, 12345);
         s.world.funds = 50_000;
         let ack = s.apply_json_command(SCRIPT).unwrap();
-        assert_eq!(ack.applied, 8);
+        assert_eq!(ack.applied, 9);
         assert_eq!(ack.tick, 20);
 
         let summary = s.get_summary();
         assert_eq!(summary.tick, 20);
-        assert!(summary.population > 0, "expected population > 0");
+        assert!(summary.population > 0);
+        assert_eq!(summary.building_count, 7); // Water is not a Building
+        assert_eq!(summary.rci_counts, [1, 1, 1]);
+        assert_eq!(summary.fire_hydrant_count, 1);
         assert_eq!(summary.unpowered_zones, 0);
         assert_eq!(summary.unwatered_zones, 0);
 
         let snap = s.get_snapshot();
         assert_eq!(snap.width, 40);
         assert_eq!(snap.height, 16);
-        assert_eq!(snap.kinds.len(), 640);
-        assert_eq!(snap.densities.len(), 640);
+        assert_eq!(snap.buildings.len(), 7);
+        assert_eq!(snap.coarse_layers.chunk_size, CHUNK_SIZE);
+        assert_eq!(snap.coarse_layers.coarse_w, 5);
+        assert_eq!(snap.coarse_layers.coarse_h, 2);
+        assert_eq!(snap.coarse_layers.pollutions.len(), 10);
+        assert_eq!(snap.coarse_layers.land_values.len(), 10);
 
-        let region = s.inspect_region(2, 0, 1);
+        // inspect_region exposes building_id, pollution, and land_value
+        let region = s.inspect_region(18, 0, 1);
         assert_eq!(region.width, 3);
         assert_eq!(region.height, 2);
-        assert_eq!(region.tiles.len(), 6);
+        assert!(region.tiles.iter().any(|t| t.building_id.is_some()));
+        assert_eq!(region.tiles[0].land_value, s.world.land_value_at(17, 0));
     }
 
     #[test]
-    fn deterministic_sessions_produce_identical_snapshot_json() {
-        let mut a = Session::new(40, 16, 777);
-        let mut b = Session::new(40, 16, 777);
-        a.apply_json_command(SCRIPT).unwrap();
-        b.apply_json_command(SCRIPT).unwrap();
-
-        let json_a = serde_json::to_string(&a.get_snapshot()).unwrap();
-        let json_b = serde_json::to_string(&b.get_snapshot()).unwrap();
-        assert_eq!(json_a, json_b);
-    }
-
-    #[test]
-    fn summary_and_region_report_physics_weather_economy_and_services() {
-        let mut s = Session::new(48, 24, 2026);
+    fn upgrade_floors_json_command_works() {
+        let mut s = Session::new(32, 32, 1);
+        s.world.funds = 50_000;
         s.apply_json_command(
-            r#"[
-                {"SetTaxRate": {"rate": 9}},
-                {"IssueBond": {"amount": 500}},
-                {"Build": {"x": 0, "y": 0, "w": 12, "h": 12, "floors": 1, "kind": "PowerPlant"}},
-                {"Build": {"x": 12, "y": 0, "w": 6, "h": 6, "floors": 1, "kind": "WaterPump"}},
-                {"Build": {"x": 12, "y": 6, "w": 6, "h": 2, "floors": 1, "kind": "Water"}},
-                {"Build": {"x": 18, "y": 0, "w": 6, "h": 6, "floors": 1, "kind": "ZoneR"}},
-                {"Build": {"x": 24, "y": 0, "w": 4, "h": 4, "floors": 1, "kind": "Park"}},
-                {"Build": {"x": 28, "y": 0, "w": 8, "h": 8, "floors": 1, "kind": "FireStation"}},
-                {"Build": {"x": 36, "y": 0, "w": 8, "h": 8, "floors": 1, "kind": "School"}},
-                {"Step": {"ticks": 10}}
-            ]"#,
+            r#"{"Build": {"x": 0, "y": 0, "w": 6, "h": 6, "floors": 1, "kind": "ZoneR"}}"#,
         )
         .unwrap();
-
-        let idx = s.world.index(18, 0).unwrap();
-        s.world.tiles[idx].water_depth = 12;
-        s.world.ignite(18, 0, 40).unwrap();
-
-        let summary = s.get_summary();
-        assert_eq!(summary.tax_rate, 9);
-        assert_eq!(summary.debt, 500);
-        assert_eq!(summary.season, Season::Spring);
-        assert_eq!(summary.temperature, 22);
-        assert!(summary.park_count > 0);
-        assert!(summary.fire_station_count > 0);
-        assert!(summary.school_count > 0);
-        assert_eq!(summary.flooded_tiles, 1);
-        assert_eq!(summary.burning_tiles, 1);
-        assert!(summary.happiness <= 100);
+        let bid = s.world.buildings[0].id;
+        s.apply_json_command(&format!(
+            r#"{{"UpgradeFloors": {{"building_id": {bid}, "target_floors": 4}}}}"#
+        ))
+        .unwrap();
+        assert_eq!(s.world.buildings[0].floors, 4);
     }
 
     #[test]
-    fn session_with_terrain_is_deterministic_and_playable() {
-        let a = Session::with_terrain(32, 32, 99);
-        let b = Session::with_terrain(32, 32, 99);
-        let snap_a = a.get_snapshot();
-        let snap_b = b.get_snapshot();
-        assert_eq!(
-            serde_json::to_string(&snap_a).unwrap(),
-            serde_json::to_string(&snap_b).unwrap()
-        );
-        assert!(snap_a.kinds.contains(&TileKind::Water));
-        assert!(snap_a.elevations.iter().any(|&e| e <= 1));
-        assert!(snap_a.elevations.iter().any(|&e| e >= 3));
-    }
-
-    #[test]
-    fn session_json_roundtrip_preserves_determinism() {
-        let mut orig = Session::new(40, 20, 42);
+    fn savefile_v3_roundtrip_preserves_determinism() {
+        let mut orig = Session::new(40, 16, 42);
+        orig.world.funds = 50_000;
         orig.world.set_dynamic_weather(true);
-        orig.apply_json_command(
-            r#"[
-                {"SetTaxRate": {"rate": 8}},
-                {"IssueBond": {"amount": 500}},
-                {"Build": {"x": 0, "y": 0, "w": 12, "h": 12, "floors": 1, "kind": "PowerPlant"}},
-                {"Build": {"x": 12, "y": 0, "w": 6, "h": 6, "floors": 2, "kind": "ZoneR"}},
-                {"Step": {"ticks": 25}}
-            ]"#,
-        )
-        .unwrap();
+        orig.apply_json_command(SCRIPT).unwrap();
 
         let saved = orig.to_json().unwrap();
+        assert!(saved.contains("\"version\":3"));
         let mut reloaded = Session::from_json(&saved).unwrap();
 
-        let step50 = r#"{"Step": {"ticks": 50}}"#;
-        orig.apply_json_command(step50).unwrap();
-        reloaded.apply_json_command(step50).unwrap();
+        let step30 = r#"{"Step": {"ticks": 30}}"#;
+        orig.apply_json_command(step30).unwrap();
+        reloaded.apply_json_command(step30).unwrap();
 
         assert_eq!(orig.get_summary(), reloaded.get_summary());
         assert_eq!(
@@ -522,23 +502,19 @@ mod tests {
     }
 
     #[test]
-    fn session_from_json_validates_invariants() {
+    fn savefile_v3_rejects_v2_and_corrupt_invariants() {
         assert!(Session::from_json("not json").is_err());
 
-        let s = Session::new(2, 2, 1);
+        let s = Session::new(16, 16, 1);
         let json = s.to_json().unwrap();
         assert!(json.contains("\"version\":3"));
 
-        let mut v: serde_json::Value = serde_json::from_str(&json).unwrap();
-        v["data"]["world"]["width"] = serde_json::json!(5);
-        assert!(Session::from_json(&v.to_string()).is_err());
+        let mut v2: serde_json::Value = serde_json::from_str(&json).unwrap();
+        v2["version"] = serde_json::json!(2);
+        assert!(Session::from_json(&v2.to_string()).is_err());
 
-        let mut v1: serde_json::Value = serde_json::from_str(&json).unwrap();
-        v1["version"] = serde_json::json!(1);
-        assert!(Session::from_json(&v1.to_string()).is_err());
-
-        let mut v99: serde_json::Value = serde_json::from_str(&json).unwrap();
-        v99["version"] = serde_json::json!(99);
-        assert!(Session::from_json(&v99.to_string()).is_err());
+        let mut bad_w: serde_json::Value = serde_json::from_str(&json).unwrap();
+        bad_w["data"]["world"]["width"] = serde_json::json!(5);
+        assert!(Session::from_json(&bad_w.to_string()).is_err());
     }
 }

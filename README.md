@@ -24,7 +24,7 @@ Run the 1,000-tick release stress test:
 cargo test --release --test stress_1000_ticks
 ```
 
-Run the headless release benchmark (32x32 and 64x64 populated maps; optional `-- --ticks <N>` override):
+Run the headless release benchmark (`256x256` and `1024x1024` populated v3 maps):
 
 ```bash
 cargo run --release -p sim-core --example bench_headless
@@ -38,11 +38,11 @@ cargo run --release -p sim-core --example bench_headless
 
 ```bash
 printf '%s\n' \
-  '{"Build":{"x":2,"y":2,"kind":"PowerPlant"}}' \
-  '{"Build":{"x":3,"y":2,"kind":"ZoneR"}}' \
-  '{"Build":{"x":4,"y":2,"kind":"Road"}}' \
+  '{"Build":{"x":0,"y":0,"w":12,"h":12,"floors":1,"kind":"PowerPlant"}}' \
+  '{"Build":{"x":12,"y":0,"w":6,"h":6,"floors":2,"kind":"ZoneR"}}' \
+  '{"Build":{"x":12,"y":6,"w":16,"h":4,"floors":1,"kind":"Road"}}' \
   '{"Step":{"ticks":50}}' \
-| cargo run --bin sim-cli -- --width 32 --height 32 --seed 42 --terrain --every 25
+| cargo run --bin sim-cli -- --width 64 --height 64 --seed 42 --every 25
 ```
 
 ### Example 2: Save and resume a deterministic session

@@ -272,6 +272,52 @@ impl World {
         serde_json::to_string(&save).map_err(|e| e.to_string())
     }
 
+    pub fn validate_invariants(&self) -> Result<(), String> {
+        if self.tiles.len() != self.width.saturating_mul(self.height) {
+            return Err(format!(
+                "tiles length {} does not match {}x{}",
+                self.tiles.len(),
+                self.width,
+                self.height
+            ));
+        }
+        let exp_cw = self.width.div_ceil(CHUNK_SIZE).max(1);
+        let exp_ch = self.height.div_ceil(CHUNK_SIZE).max(1);
+        let exp_cn = exp_cw * exp_ch;
+        if self.coarse.width != exp_cw
+            || self.coarse.height != exp_ch
+            || self.coarse.pollution.len() != exp_cn
+            || self.coarse.land_value.len() != exp_cn
+        {
+            return Err(format!(
+                "invalid coarse_grid dimensions: {}x{} (expected {}x{})",
+                self.coarse.width, self.coarse.height, exp_cw, exp_ch
+            ));
+        }
+        if self.tax_rate > 20 {
+            return Err(format!("invalid tax_rate: {}", self.tax_rate));
+        }
+        if self.wind.0.abs() > 1 || self.wind.1.abs() > 1 {
+            return Err(format!("invalid wind: {:?}", self.wind));
+        }
+        // Validate building_id referential integrity
+        let max_id = self.buildings.iter().map(|b| b.id).max().unwrap_or(0) as usize;
+        let mut exists = vec![false; max_id + 1];
+        for b in &self.buildings {
+            exists[b.id as usize] = true;
+        }
+        for (idx, t) in self.tiles.iter().enumerate() {
+            if let Some(bid) = t.building_id {
+                if (bid as usize) > max_id || !exists[bid as usize] {
+                    return Err(format!(
+                        "tile {idx} references missing building_id {bid}"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn from_json(json: &str) -> Result<Self, String> {
         let save: SaveFile<Self> = serde_json::from_str(json).map_err(|e| e.to_string())?;
         if save.version != SAVE_VERSION {
@@ -281,20 +327,7 @@ impl World {
             ));
         }
         let world = save.data;
-        if world.tiles.len() != world.width.saturating_mul(world.height) {
-            return Err(format!(
-                "tiles length {} does not match {}x{}",
-                world.tiles.len(),
-                world.width,
-                world.height
-            ));
-        }
-        if world.tax_rate > 20 {
-            return Err(format!("invalid tax_rate: {}", world.tax_rate));
-        }
-        if world.wind.0.abs() > 1 || world.wind.1.abs() > 1 {
-            return Err(format!("invalid wind: {:?}", world.wind));
-        }
+        world.validate_invariants()?;
         Ok(world)
     }
 }
