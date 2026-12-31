@@ -3092,4 +3092,332 @@ mod tests {
         assert_eq!(orig.buildings, reloaded.buildings);
         assert_eq!(orig.to_json().unwrap(), reloaded.to_json().unwrap());
     }
+
+    #[test]
+    fn seamless_line_pipe_overlap_and_road_crossing() {
+        let mut w = World::new(64, 32, 1101);
+        w.funds = 1_000_000;
+        // River along x=0..4
+        w.apply_command(Command::Build {
+            x: 0,
+            y: 0,
+            w: 4,
+            h: 32,
+            floors: 1,
+            kind: TileKind::Water,
+        })
+        .unwrap();
+        // PowerPlant + WaterPump
+        w.apply_command(Command::Build {
+            x: 4,
+            y: 4,
+            w: 12,
+            h: 12,
+            floors: 1,
+            kind: TileKind::PowerPlant,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 4,
+            y: 16,
+            w: 6,
+            h: 6,
+            floors: 1,
+            kind: TileKind::WaterPump,
+        })
+        .unwrap();
+        // Vertical Road at x=20..24, y=0..28
+        w.apply_command(Command::Build {
+            x: 20,
+            y: 0,
+            w: 4,
+            h: 28,
+            floors: 1,
+            kind: TileKind::Road,
+        })
+        .unwrap();
+        // Initial PowerLine segment x=16..20, y=8
+        w.apply_command(Command::Build {
+            x: 16,
+            y: 8,
+            w: 4,
+            h: 1,
+            floors: 1,
+            kind: TileKind::PowerLine,
+        })
+        .unwrap();
+
+        // Drag PowerLine from x=16..30, y=8: overlaps 4 existing tiles + crosses 4 Road tiles + 6 new empty tiles = 10 new segments
+        let funds_before = w.funds;
+        w.apply_command(Command::Build {
+            x: 16,
+            y: 8,
+            w: 14,
+            h: 1,
+            floors: 1,
+            kind: TileKind::PowerLine,
+        })
+        .unwrap();
+        assert_eq!(funds_before - w.funds, 10, "should only charge for 10 new PowerLine segments");
+        assert_eq!(w.get_tile(21, 8).unwrap().kind, TileKind::Road);
+        assert!(w.get_tile(21, 8).unwrap().has_power_line);
+
+        // Drag WaterPipe from x=10..30, y=18 crossing the Road
+        w.apply_command(Command::Build {
+            x: 10,
+            y: 18,
+            w: 20,
+            h: 1,
+            floors: 1,
+            kind: TileKind::WaterPipe,
+        })
+        .unwrap();
+        assert_eq!(w.get_tile(21, 18).unwrap().kind, TileKind::Road);
+        assert!(w.get_tile(21, 18).unwrap().has_water_pipe);
+
+        // ZoneR on the far side of the road at (30, 8, 6x12) touching both lines
+        w.apply_command(Command::Build {
+            x: 30,
+            y: 8,
+            w: 6,
+            h: 12,
+            floors: 2,
+            kind: TileKind::ZoneR,
+        })
+        .unwrap();
+
+        w.step(1);
+        let zr = w.buildings.iter().find(|b| b.kind == TileKind::ZoneR).unwrap();
+        assert!(zr.powered, "power should propagate across Road via has_power_line");
+        assert!(zr.watered, "water should propagate across Road via has_water_pipe");
+    }
+
+    #[test]
+    fn two_tile_utility_pickup_margin() {
+        let mut w = World::new(64, 32, 1102);
+        w.funds = 1_000_000;
+        w.apply_command(Command::Build {
+            x: 0,
+            y: 0,
+            w: 4,
+            h: 32,
+            floors: 1,
+            kind: TileKind::Water,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 4,
+            y: 4,
+            w: 12,
+            h: 12,
+            floors: 1,
+            kind: TileKind::PowerPlant,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 4,
+            y: 16,
+            w: 6,
+            h: 6,
+            floors: 1,
+            kind: TileKind::WaterPump,
+        })
+        .unwrap();
+        // Energized PowerLine & WaterPipe along y=10 and y=18 from x=16..26
+        w.apply_command(Command::Build {
+            x: 16,
+            y: 10,
+            w: 10,
+            h: 1,
+            floors: 1,
+            kind: TileKind::PowerLine,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 10,
+            y: 18,
+            w: 16,
+            h: 1,
+            floors: 1,
+            kind: TileKind::WaterPipe,
+        })
+        .unwrap();
+
+        // Near ZoneR at x=27, y=10..20 (1 empty tile gap => 2 tiles away from x=25)
+        w.apply_command(Command::Build {
+            x: 27,
+            y: 10,
+            w: 6,
+            h: 10,
+            floors: 2,
+            kind: TileKind::ZoneR,
+        })
+        .unwrap();
+        // Far ZoneR at x=38, y=10..20 (far beyond 2-tile margin)
+        w.apply_command(Command::Build {
+            x: 38,
+            y: 10,
+            w: 6,
+            h: 10,
+            floors: 2,
+            kind: TileKind::ZoneR,
+        })
+        .unwrap();
+
+        w.step(1);
+        let z_near = w.buildings.iter().find(|b| b.x == 27).unwrap();
+        let z_far = w.buildings.iter().find(|b| b.x == 38).unwrap();
+        assert!(z_near.powered && z_near.watered, "2-tile pickup should power & water near ZoneR");
+        assert!(!z_far.powered && !z_far.watered, "far ZoneR beyond 2-tile margin must remain unpowered/unwatered");
+    }
+
+    #[test]
+    fn curved_river_hydro_dam_placement_and_power() {
+        let mut w = World::new(32, 32, 1103);
+        w.funds = 1_000_000;
+        // River strip y=10..14 (4 tiles wide) flowing x=0 (elev 3) -> x=31 (elev 0)
+        for x in 0..32 {
+            let elev = if x < 12 { 3 } else if x < 16 { 2 } else { 1 };
+            for y in 0..32 {
+                w.set_elevation(x, y, elev).unwrap();
+            }
+            for y in 10..14 {
+                w.set_tile(
+                    x,
+                    y,
+                    Tile {
+                        kind: TileKind::Water,
+                        elevation: elev,
+                        water_depth: 12,
+                        ..Tile::default()
+                    },
+                )
+                .unwrap();
+            }
+        }
+
+        // Place HydroDam 4x10 at (12, 7): spans 4 water rows (y=10..14) + 6 riverbank rows => 40% water (>= 35%)
+        w.apply_command(Command::Build {
+            x: 12,
+            y: 7,
+            w: 4,
+            h: 10,
+            floors: 1,
+            kind: TileKind::HydroDam,
+        })
+        .unwrap();
+        w.step(2);
+        let dam = w.buildings.iter().find(|b| b.kind == TileKind::HydroDam).unwrap();
+        assert!(dam.hydro_output > 0, "curved-river HydroDam should generate positive power");
+    }
+
+    #[test]
+    fn auto_flatten_terrain_and_steep_cliff_rejection() {
+        let mut w = World::new(32, 32, 1104);
+        w.funds = 1_000_000;
+        // Mild slope (diff = 3) at (4..10, 4..10)
+        for y in 4..10 {
+            for x in 4..10 {
+                let elev = if x < 7 { 2 } else { 5 };
+                w.set_elevation(x, y, elev).unwrap();
+            }
+        }
+        let funds_before = w.funds;
+        w.apply_command(Command::Build {
+            x: 4,
+            y: 4,
+            w: 6,
+            h: 6,
+            floors: 1,
+            kind: TileKind::ZoneR,
+        })
+        .unwrap();
+        let target = w.get_tile(4, 4).unwrap().elevation;
+        for y in 4..10 {
+            for x in 4..10 {
+                assert_eq!(w.get_tile(x, y).unwrap().elevation, target);
+            }
+        }
+        let base_cost = build_cost(TileKind::ZoneR, 6, 6, 1);
+        assert!(
+            funds_before - w.funds > base_cost,
+            "funds deducted should include grading surcharge"
+        );
+
+        // Steep cliff (diff = 8 > MAX_AUTO_FLATTEN_DIFF = 6) at (16..22, 4..10) => rejected
+        for y in 4..10 {
+            for x in 16..22 {
+                let elev = if x < 19 { 1 } else { 9 };
+                w.set_elevation(x, y, elev).unwrap();
+            }
+        }
+        let err = w
+            .apply_command(Command::Build {
+                x: 16,
+                y: 4,
+                w: 6,
+                h: 6,
+                floors: 1,
+                kind: TileKind::ZoneR,
+            })
+            .unwrap_err();
+        assert!(err.contains("Terrain too steep"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn save_load_v3_determinism_crossings_flatten_hydro() {
+        let mut orig = World::new(48, 32, 1105);
+        orig.funds = 1_000_000;
+        for y in 4..10 {
+            for x in 20..26 {
+                orig.set_elevation(x, y, if x < 23 { 2 } else { 4 }).unwrap();
+            }
+        }
+        orig.apply_command(Command::Build {
+            x: 0,
+            y: 4,
+            w: 12,
+            h: 12,
+            floors: 1,
+            kind: TileKind::PowerPlant,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 14,
+            y: 0,
+            w: 4,
+            h: 24,
+            floors: 1,
+            kind: TileKind::Road,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 12,
+            y: 6,
+            w: 8,
+            h: 1,
+            floors: 1,
+            kind: TileKind::PowerLine,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 20,
+            y: 4,
+            w: 6,
+            h: 6,
+            floors: 2,
+            kind: TileKind::ZoneR,
+        })
+        .unwrap();
+
+        orig.step(5);
+        let saved = orig.to_json().unwrap();
+        assert!(saved.contains("\"version\":3"));
+        let mut reloaded = World::from_json(&saved).unwrap();
+
+        orig.step(30);
+        reloaded.step(30);
+
+        assert_eq!(orig.to_json().unwrap(), reloaded.to_json().unwrap());
+    }
 }

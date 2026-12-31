@@ -99,6 +99,14 @@ fn is_water_conductive(kind: TileKind) -> bool {
     )
 }
 
+fn is_power_conductive_tile(t: &crate::tile::Tile) -> bool {
+    is_power_conductive(t.kind) || t.has_power_line
+}
+
+fn is_water_conductive_tile(t: &crate::tile::Tile) -> bool {
+    is_water_conductive(t.kind) || t.has_water_pipe
+}
+
 fn consumer_tier(kind: TileKind) -> u8 {
     match kind {
         TileKind::WaterPump
@@ -280,7 +288,7 @@ pub fn update_power(world: &mut World) {
             let (x, y) = (idx % w, idx / w);
             for (nx, ny) in neighbors(w, h, x, y) {
                 let ni = ny * w + nx;
-                if power_seen[ni] != stamp && is_power_conductive(world.tiles[ni].kind) {
+                if power_seen[ni] != stamp && is_power_conductive_tile(&world.tiles[ni]) {
                     power_seen[ni] = stamp;
                     queue.push_back(ni);
                 }
@@ -344,11 +352,13 @@ pub fn update_power(world: &mut World) {
                 for (nx, ny) in neighbors(w, h, x, y) {
                     let ni = ny * w + nx;
                     let nt = world.tiles[ni];
-                    if !is_power_conductive(nt.kind) {
+                    if !is_power_conductive_tile(&nt) {
                         continue;
                     }
                     let drop = if cur_bid.is_some() && cur_bid == nt.building_id {
                         0
+                    } else if nt.has_power_line {
+                        DROP_LINE
                     } else {
                         match nt.kind {
                             TileKind::PowerLine
@@ -513,6 +523,40 @@ pub fn update_power(world: &mut World) {
         }
     }
 
+    // 2-tile Chebyshev utility pickup margin around energized power conductors (for consumer buildings only)
+    for b in &mut world.buildings {
+        if b.power_ratio > 0 || consumer_tier(b.kind) == 0 {
+            continue;
+        }
+        let x0 = b.x.saturating_sub(2);
+        let y0 = b.y.saturating_sub(2);
+        let x1 = (b.x + (b.w as usize) + 2).min(w);
+        let y1 = (b.y + (b.h as usize) + 2).min(h);
+        let mut best_v = 0u8;
+        for ty in y0..y1 {
+            for tx in x0..x1 {
+                let t = world.tiles[ty * w + tx];
+                if t.powered && t.voltage >= MIN_VOLTAGE && is_power_conductive_tile(&t) {
+                    if t.voltage > best_v {
+                        best_v = t.voltage;
+                    }
+                }
+            }
+        }
+        if best_v >= MIN_VOLTAGE {
+            b.power_ratio = 100;
+            b.powered = true;
+            for dy in 0..(b.h as usize) {
+                for dx in 0..(b.w as usize) {
+                    let ti = (b.y + dy) * w + (b.x + dx);
+                    world.tiles[ti].voltage = best_v;
+                    world.tiles[ti].powered = true;
+                    dirty_power_tiles.push(ti);
+                }
+            }
+        }
+    }
+
     world.scratch.power_seen = power_seen;
     world.scratch.dial_finalized = dial_finalized;
     world.scratch.power_buckets = power_buckets;
@@ -670,15 +714,16 @@ pub fn update_water(world: &mut World) {
             let (x, y) = (tile_idx % w, tile_idx / w);
             for (nx, ny) in neighbors(w, h, x, y) {
                 let ni = ny * w + nx;
-                if water_seen[ni] == stamp || !is_water_conductive(world.tiles[ni].kind) {
+                if water_seen[ni] == stamp || !is_water_conductive_tile(&world.tiles[ni]) {
                     continue;
                 }
                 let nt_kind = world.tiles[ni].kind;
+                let is_pipe = nt_kind == TileKind::WaterPipe || world.tiles[ni].has_water_pipe;
                 let drop = if u_bid.is_some() && u_bid == world.tiles[ni].building_id {
                     0
                 } else {
                     let v_elev = world.tiles[ni].elevation;
-                    if nt_kind == TileKind::WaterPipe {
+                    if is_pipe {
                         if v_elev > u_elev {
                             1u8.saturating_add((v_elev - u_elev).saturating_mul(4))
                         } else if v_elev == u_elev {
@@ -703,15 +748,19 @@ pub fn update_water(world: &mut World) {
         }
     }
 
-    // Building-level water check using min_water_pressure = 10 + floors * 2 with partial degradation
+    // Building-level water check using min_water_pressure = 10 + floors * 2 with 2-tile pickup margin
     for b in &mut world.buildings {
         let req = b.min_water_pressure();
+        let x0 = b.x.saturating_sub(2);
+        let y0 = b.y.saturating_sub(2);
+        let x1 = (b.x + (b.w as usize) + 2).min(w);
+        let y1 = (b.y + (b.h as usize) + 2).min(h);
         let mut max_p = 0u8;
-        for dy in 0..(b.h as usize) {
-            for dx in 0..(b.w as usize) {
-                let p = world.tiles[(b.y + dy) * w + (b.x + dx)].water_pressure;
-                if p > max_p {
-                    max_p = p;
+        for ty in y0..y1 {
+            for tx in x0..x1 {
+                let t = world.tiles[ty * w + tx];
+                if t.water_pressure > max_p && is_water_conductive_tile(&t) {
+                    max_p = t.water_pressure;
                 }
             }
         }

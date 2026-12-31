@@ -1,10 +1,14 @@
 use serde::{Deserialize, Serialize};
 
 use crate::building::{
-    build_cost, max_floors, repair_cost, upgrade_floors_cost, validate_footprint, Building,
+    build_cost, max_floors, repair_cost, unit_cost, upgrade_floors_cost, validate_footprint,
+    Building,
 };
 use crate::tile::{Tile, TileKind};
 use crate::world::{World, MAX_DEBT};
+
+pub const MAX_AUTO_FLATTEN_DIFF: u8 = 6;
+pub const GRADING_COST_PER_UNIT: i64 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Command {
@@ -77,7 +81,131 @@ impl World {
                     ));
                 }
 
+                // Seamless PowerLine / WaterPipe placement: auto-skip existing same-kind tiles & allow road crossings
+                if matches!(kind, TileKind::PowerLine | TileKind::WaterPipe) {
+                    let is_power = kind == TileKind::PowerLine;
+                    let mut new_road_crossings: Vec<usize> = Vec::new();
+                    let mut new_empty_tiles: Vec<(usize, usize)> = Vec::new();
+
+                    for dy in 0..h_usize {
+                        for dx in 0..w_usize {
+                            let tx = x + dx;
+                            let ty = y + dy;
+                            let idx = ty * self.width + tx;
+                            let tile = self.tiles[idx];
+
+                            let already_present = tile.kind == kind
+                                || (is_power && tile.has_power_line)
+                                || (!is_power && tile.has_water_pipe);
+                            if already_present {
+                                continue;
+                            }
+
+                            if matches!(
+                                tile.kind,
+                                TileKind::Road
+                                    | TileKind::Avenue
+                                    | TileKind::Highway
+                                    | TileKind::Bridge
+                            ) {
+                                new_road_crossings.push(idx);
+                                continue;
+                            }
+
+                            if tile.building_id.is_some() {
+                                return Err(format!(
+                                    "overlap with existing building at ({tx}, {ty})"
+                                ));
+                            }
+                            if !is_power && tile.kind == TileKind::Water {
+                                return Err(format!(
+                                    "{kind:?} cannot be built on Water at ({tx}, {ty})"
+                                ));
+                            }
+                            new_empty_tiles.push((tx, ty));
+                        }
+                    }
+
+                    let new_count = new_road_crossings.len() + new_empty_tiles.len();
+                    if new_count == 0 {
+                        return Ok(());
+                    }
+
+                    self.funds -= unit_cost(kind) * (new_count as i64);
+
+                    for idx in new_road_crossings {
+                        if is_power {
+                            self.tiles[idx].has_power_line = true;
+                        } else {
+                            self.tiles[idx].has_water_pipe = true;
+                        }
+                    }
+
+                    // Group contiguous new_empty_tiles into linear Building segments
+                    if !new_empty_tiles.is_empty() {
+                        let horiz = w_usize >= h_usize;
+                        let mut seg_start = 0usize;
+                        while seg_start < new_empty_tiles.len() {
+                            let mut seg_end = seg_start + 1;
+                            while seg_end < new_empty_tiles.len() {
+                                let (px, py) = new_empty_tiles[seg_end - 1];
+                                let (cx, cy) = new_empty_tiles[seg_end];
+                                let contiguous = if horiz {
+                                    cy == py && cx == px + 1
+                                } else {
+                                    cx == px && cy == py + 1
+                                };
+                                if contiguous {
+                                    seg_end += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            let (sx, sy) = new_empty_tiles[seg_start];
+                            let len = (seg_end - seg_start) as u16;
+                            let (sw, sh) = if horiz { (len, 1u16) } else { (1u16, len) };
+                            let id = self.next_building_id;
+                            self.next_building_id += 1;
+                            self.buildings.push(Building {
+                                id,
+                                kind,
+                                x: sx,
+                                y: sy,
+                                w: sw,
+                                h: sh,
+                                floors: 1,
+                                powered: false,
+                                watered: false,
+                                power_ratio: 0,
+                                water_ratio: 0,
+                                water_storage: 0,
+                                hydro_output: 0,
+                                damage: 0,
+                            });
+                            for &(tx, ty) in &new_empty_tiles[seg_start..seg_end] {
+                                let idx = ty * self.width + tx;
+                                self.tiles[idx].kind = kind;
+                                self.tiles[idx].building_id = Some(id);
+                            }
+                            seg_start = seg_end;
+                        }
+                    }
+
+                    if is_power {
+                        self.power_version = self.power_version.wrapping_add(1);
+                    } else {
+                        self.water_version = self.water_version.wrapping_add(1);
+                    }
+                    return Ok(());
+                }
+
                 // Check terrain and overlap across entire footprint
+                let mut water_tiles = 0usize;
+                let total_tiles = w_usize * h_usize;
+                let mut min_elev = u8::MAX;
+                let mut max_elev = 0u8;
+                let mut sum_elev: u32 = 0;
+
                 for dy in 0..h_usize {
                     for dx in 0..w_usize {
                         let tx = x + dx;
@@ -87,7 +215,7 @@ impl World {
                             return Err(format!("overlap with existing building at ({tx}, {ty})"));
                         }
                         match kind {
-                            TileKind::Bridge | TileKind::HydroDam => {
+                            TileKind::Bridge => {
                                 if tile.kind != TileKind::Water {
                                     return Err(format!(
                                         "{kind:?} can only be built on Water (found {:?} at ({tx}, {ty}))",
@@ -95,20 +223,81 @@ impl World {
                                     ));
                                 }
                             }
-                            TileKind::Water | TileKind::Empty | TileKind::PowerLine => {}
+                            TileKind::HydroDam => {
+                                if tile.kind == TileKind::Water || tile.water_depth > 0 {
+                                    water_tiles += 1;
+                                }
+                            }
+                            TileKind::Water | TileKind::Empty => {}
                             _ => {
-                                if tile.kind == TileKind::Water {
+                                if tile.kind == TileKind::Water || tile.water_depth > 0 {
                                     return Err(format!(
                                         "{kind:?} cannot be built on Water at ({tx}, {ty})"
                                     ));
                                 }
                             }
                         }
+                        min_elev = min_elev.min(tile.elevation);
+                        max_elev = max_elev.max(tile.elevation);
+                        sum_elev += tile.elevation as u32;
                     }
                 }
 
-                let cost = build_cost(kind, w, h, floors);
+                if kind == TileKind::HydroDam && water_tiles * 100 < total_tiles * 35 {
+                    return Err(format!(
+                        "HydroDam requires at least 35% river water tiles (found {water_tiles}/{total_tiles})"
+                    ));
+                }
+
+                let is_solid_building = matches!(
+                    kind,
+                    TileKind::ZoneR
+                        | TileKind::ZoneC
+                        | TileKind::ZoneI
+                        | TileKind::Hospital
+                        | TileKind::School
+                        | TileKind::PowerPlant
+                        | TileKind::WaterPump
+                        | TileKind::WaterTower
+                        | TileKind::Substation
+                        | TileKind::FireStation
+                        | TileKind::GarbageFacility
+                        | TileKind::Park
+                );
+
+                let mut grading_cost: i64 = 0;
+                let mut flatten_to: Option<u8> = None;
+                if is_solid_building {
+                    let diff = max_elev.saturating_sub(min_elev);
+                    if diff > MAX_AUTO_FLATTEN_DIFF {
+                        return Err(format!(
+                            "Terrain too steep (elevation diff {diff} > {MAX_AUTO_FLATTEN_DIFF})"
+                        ));
+                    }
+                    if diff > 0 {
+                        let target_elev = (sum_elev / (total_tiles as u32)) as u8;
+                        let mut total_delta: i64 = 0;
+                        for dy in 0..h_usize {
+                            for dx in 0..w_usize {
+                                let e = self.tiles[(y + dy) * self.width + (x + dx)].elevation;
+                                total_delta += e.abs_diff(target_elev) as i64;
+                            }
+                        }
+                        grading_cost = total_delta * GRADING_COST_PER_UNIT;
+                        flatten_to = Some(target_elev);
+                    }
+                }
+
+                let cost = build_cost(kind, w, h, floors) + grading_cost;
                 self.funds -= cost;
+
+                if let Some(target_elev) = flatten_to {
+                    for dy in 0..h_usize {
+                        for dx in 0..w_usize {
+                            self.tiles[(y + dy) * self.width + (x + dx)].elevation = target_elev;
+                        }
+                    }
+                }
 
                 if matches!(kind, TileKind::Water | TileKind::Empty) {
                     for dy in 0..h_usize {
