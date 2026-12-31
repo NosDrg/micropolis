@@ -863,7 +863,7 @@ mod tests {
         w.rain_intensity = 2;
         w.step(50);
         for t in &w.tiles {
-            if t.kind == TileKind::Water {
+            if t.kind == TileKind::Water && t.elevation == 0 {
                 assert_eq!(t.water_depth, 0);
             }
         }
@@ -1179,5 +1179,116 @@ mod tests {
         assert!(w.get_tile(0, 0).unwrap().pollution >= 10);
         assert_eq!(w.get_tile(3, 0).unwrap().pollution, 0);
         assert!(w.get_tile(0, 0).unwrap().pollution > w.get_tile(3, 0).unwrap().pollution);
+    }
+
+    #[test]
+    fn high_elevation_water_and_river_slope() {
+        let w = World::with_terrain(32, 32, 123);
+        let left_elev = (0..32)
+            .filter_map(|y| {
+                let t = w.get_tile(0, y).unwrap();
+                (t.kind == TileKind::Water).then_some(t.elevation)
+            })
+            .max()
+            .expect("expected water on left border");
+        let right_elev = (0..32)
+            .filter_map(|y| {
+                let t = w.get_tile(31, y).unwrap();
+                (t.kind == TileKind::Water).then_some(t.elevation)
+            })
+            .min()
+            .expect("expected water on right border");
+        assert!(left_elev > 0, "upstream river should have elevation > 0");
+        assert_eq!(right_elev, 0, "downstream outlet should have elevation == 0");
+    }
+
+    #[test]
+    fn hydro_dam_impoundment_and_clean_power() {
+        let build_river = || {
+            let mut w = World::new(5, 2, 99);
+            w.funds = 500;
+            let elevs = [3u8, 2, 2, 1, 0];
+            for (x, &e) in elevs.iter().enumerate() {
+                w.set_tile(
+                    x,
+                    0,
+                    Tile {
+                        kind: TileKind::Water,
+                        elevation: e,
+                        water_depth: if e > 0 { 10 } else { 0 },
+                        ..Tile::default()
+                    },
+                )
+                .unwrap();
+                w.set_elevation(x, 1, 3).unwrap();
+            }
+            w.set_tile(
+                2,
+                1,
+                Tile { kind: TileKind::ZoneR, elevation: 3, density: 2, ..Tile::default() },
+            )
+            .unwrap();
+            w
+        };
+
+        let mut no_dam = build_river();
+        no_dam.step(10);
+
+        let mut with_dam = build_river();
+        // Cannot build HydroDam on non-Water
+        assert!(with_dam
+            .apply_command(Command::Build { x: 0, y: 1, kind: TileKind::HydroDam })
+            .is_err());
+        // Build HydroDam on Water at (2, 0)
+        with_dam
+            .apply_command(Command::Build { x: 2, y: 0, kind: TileKind::HydroDam })
+            .unwrap();
+        with_dam.step(10);
+
+        // Impoundment raises upstream water_depth relative to free-flowing river
+        assert!(with_dam.get_tile(1, 0).unwrap().water_depth >= no_dam.get_tile(1, 0).unwrap().water_depth);
+        // Generates clean power for connected ZoneR with 0 pollution
+        assert!(with_dam.get_tile(2, 0).unwrap().hydro_output > 0);
+        assert!(with_dam.get_tile(2, 1).unwrap().powered);
+        assert_eq!(with_dam.get_tile(2, 0).unwrap().pollution, 0);
+    }
+
+    #[test]
+    fn hydro_dam_wet_spillway_and_dry_shutdown() {
+        let mut w = World::new(5, 1, 100);
+        let elevs = [3u8, 2, 2, 1, 0];
+        for (x, &e) in elevs.iter().enumerate() {
+            w.set_tile(
+                x,
+                0,
+                Tile {
+                    kind: TileKind::Water,
+                    elevation: e,
+                    water_depth: if e > 0 { 10 } else { 0 },
+                    ..Tile::default()
+                },
+            )
+            .unwrap();
+        }
+        w.apply_command(Command::Build { x: 2, y: 0, kind: TileKind::HydroDam }).unwrap();
+
+        // Wet phase: heavy rain pushes reservoir to spillway threshold and releases downstream
+        w.rain_intensity = 10;
+        for _ in 0..5 {
+            hydrology::update_hydrology(&mut w);
+        }
+        let wet_output = w.get_tile(2, 0).unwrap().hydro_output;
+        assert!(wet_output > 0);
+        assert!(w.get_tile(3, 0).unwrap().water_depth > 0);
+
+        // Dry phase: cut upstream water source and drain reservoir -> hydro_output drops to 0
+        w.rain_intensity = 0;
+        w.tiles[0].kind = TileKind::Empty;
+        w.tiles[0].water_depth = 0;
+        for _ in 0..20 {
+            hydrology::update_hydrology(&mut w);
+        }
+        assert_eq!(w.get_tile(1, 0).unwrap().water_depth, 0);
+        assert_eq!(w.get_tile(2, 0).unwrap().hydro_output, 0);
     }
 }

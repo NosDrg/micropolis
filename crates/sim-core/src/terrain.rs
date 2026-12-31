@@ -78,14 +78,22 @@ pub fn generate_terrain(world: &mut World) {
     let mut ry = world.rng.gen_range(y_lo..=y_hi);
 
     for x in 0..w {
+        let river_elev = if w <= 1 {
+            0
+        } else {
+            (3 * (w - 1 - x) / (w - 1)) as u8
+        };
+        let init_depth = if river_elev > 0 { 10 } else { 0 };
         let idx = ry * w + x;
         world.tiles[idx].kind = TileKind::Water;
-        world.tiles[idx].elevation = 0;
+        world.tiles[idx].elevation = river_elev;
+        world.tiles[idx].water_depth = init_depth;
 
         if ry + 1 < h && world.rng.gen_range(0..100) < 35 {
             let idx2 = (ry + 1) * w + x;
             world.tiles[idx2].kind = TileKind::Water;
-            world.tiles[idx2].elevation = 0;
+            world.tiles[idx2].elevation = river_elev;
+            world.tiles[idx2].water_depth = init_depth;
         }
 
         if x + 1 < w {
@@ -108,7 +116,8 @@ pub fn generate_terrain(world: &mut World) {
                 // Keep river orthogonally connected
                 let conn = best_y * w + x;
                 world.tiles[conn].kind = TileKind::Water;
-                world.tiles[conn].elevation = 0;
+                world.tiles[conn].elevation = river_elev;
+                world.tiles[conn].water_depth = init_depth;
             }
             ry = best_y;
         }

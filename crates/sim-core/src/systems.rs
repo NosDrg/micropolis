@@ -39,6 +39,7 @@ fn is_power_conductive(kind: TileKind) -> bool {
     matches!(
         kind,
         TileKind::PowerPlant
+            | TileKind::HydroDam
             | TileKind::PowerLine
             | TileKind::WaterPump
             | TileKind::ZoneR
@@ -144,9 +145,12 @@ pub fn update_power(world: &mut World) {
         while let Some(idx) = queue.pop_front() {
             comp_tiles.push(idx);
             let t = world.tiles[idx];
-            if t.kind == TileKind::PowerPlant
+            if (t.kind == TileKind::PowerPlant
                 && t.water_depth < crate::hydrology::POWER_FLOOD_THRESHOLD
-                && t.fire_intensity < crate::fire::POWER_FIRE_THRESHOLD
+                && t.fire_intensity < crate::fire::POWER_FIRE_THRESHOLD)
+                || (t.kind == TileKind::HydroDam
+                    && t.hydro_output > 0
+                    && t.fire_intensity < crate::fire::POWER_FIRE_THRESHOLD)
             {
                 plants.push(idx);
             }
@@ -202,7 +206,9 @@ pub fn update_power(world: &mut World) {
                         continue;
                     }
                     let drop = match nk {
-                        TileKind::PowerLine | TileKind::PowerPlant => DROP_LINE,
+                        TileKind::PowerLine | TileKind::PowerPlant | TileKind::HydroDam => {
+                            DROP_LINE
+                        }
                         _ => DROP_ZONE,
                     };
                     let nv = voltage.saturating_sub(drop);
@@ -240,10 +246,14 @@ pub fn update_power(world: &mut World) {
                         }
                     }
                 }
-                let overloaded = assigned_load
-                    .iter()
-                    .enumerate()
-                    .any(|(slot, &load)| !tripped[slot] && load > PLANT_CAPACITY);
+                let overloaded = assigned_load.iter().enumerate().any(|(slot, &load)| {
+                    let cap = if world.tiles[plants[slot]].kind == TileKind::HydroDam {
+                        world.tiles[plants[slot]].hydro_output
+                    } else {
+                        PLANT_CAPACITY
+                    };
+                    !tripped[slot] && load > cap
+                });
                 if !overloaded {
                     resolved_max_tier = Some(max_tier);
                     break;
@@ -266,7 +276,12 @@ pub fn update_power(world: &mut World) {
 
             let mut any_tripped = false;
             for (slot, &load) in assigned_load.iter().enumerate() {
-                if !tripped[slot] && load > PLANT_CAPACITY {
+                let cap = if world.tiles[plants[slot]].kind == TileKind::HydroDam {
+                    world.tiles[plants[slot]].hydro_output
+                } else {
+                    PLANT_CAPACITY
+                };
+                if !tripped[slot] && load > cap {
                     tripped[slot] = true;
                     any_tripped = true;
                 }
@@ -700,6 +715,7 @@ pub fn update_zones_and_economy(world: &mut World) {
                 TileKind::Road | TileKind::Park => upkeep += 1,
                 TileKind::Avenue => upkeep += 2,
                 TileKind::PowerPlant => upkeep += 15,
+                TileKind::HydroDam => upkeep += 2,
                 TileKind::WaterPump => upkeep += 10,
                 TileKind::FireStation => upkeep += 5,
                 TileKind::School => upkeep += 4,

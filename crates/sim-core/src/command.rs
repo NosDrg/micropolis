@@ -20,6 +20,12 @@ impl World {
                 let mut tile = *self
                     .get_tile(x, y)
                     .ok_or_else(|| format!("out of bounds: ({x}, {y})"))?;
+                if kind == TileKind::HydroDam {
+                    if tile.kind != TileKind::Water {
+                        return Err("HydroDam can only be built on Water".to_string());
+                    }
+                    self.funds -= 250;
+                }
                 tile.kind = kind;
                 self.set_tile(x, y, tile)
             }

@@ -6,23 +6,54 @@ pub const ROAD_IMPASSABLE_THRESHOLD: u16 = 20;
 pub const ROAD_SLOW_THRESHOLD: u16 = 10;
 pub const ROAD_FLOOD_PENALTY: u32 = 50;
 pub const ZONE_FLOOD_THRESHOLD: u16 = 10;
+pub const DAM_RESERVOIR_CAP: u16 = 40;
+pub const DAM_SPILLWAY_THRESHOLD: u16 = 30;
+pub const DAM_BASE_RELEASE: u16 = 6;
 
 pub fn update_hydrology(world: &mut World) {
     if world.rain_intensity == 0
-        && !world
-            .tiles
-            .iter()
-            .any(|t| t.water_depth > 0 || t.soil_moisture > 0)
+        && !world.tiles.iter().any(|t| {
+            t.water_depth > 0
+                || t.soil_moisture > 0
+                || t.kind == TileKind::HydroDam
+                || (t.kind == TileKind::Water && t.elevation > 0)
+        })
     {
         return;
     }
 
     let (w, h) = (world.width, world.height);
 
+    // River Source: border Water tiles with elevation > 0 and a lower neighbor receive steady inflow
+    let source_inflow: u16 = if world.rain_intensity == 0 { 4 } else { 6 };
+    for y in 0..h {
+        for x in 0..w {
+            if x != 0 && x != w - 1 && y != 0 && y != h - 1 {
+                continue;
+            }
+            let idx = y * w + x;
+            let t = world.tiles[idx];
+            if t.kind == TileKind::Water && t.elevation > 0 {
+                let has_lower = [
+                    (x.wrapping_sub(1), y),
+                    (x + 1, y),
+                    (x, y.wrapping_sub(1)),
+                    (x, y + 1),
+                ]
+                .into_iter()
+                .any(|(nx, ny)| nx < w && ny < h && world.tiles[ny * w + nx].elevation < t.elevation);
+                if has_lower {
+                    world.tiles[idx].water_depth =
+                        world.tiles[idx].water_depth.saturating_add(source_inflow).min(30);
+                }
+            }
+        }
+    }
+
     if world.rain_intensity > 0 {
         let rain = world.rain_intensity as u16;
         for tile in &mut world.tiles {
-            if tile.kind != TileKind::Water {
+            if tile.kind != TileKind::Water || tile.elevation > 0 {
                 tile.water_depth = tile.water_depth.saturating_add(rain);
             }
         }
@@ -33,7 +64,9 @@ pub fn update_hydrology(world: &mut World) {
     for tile in &mut world.tiles {
         let (base_absorb, cap): (u16, u8) = match tile.kind {
             TileKind::Water => {
-                tile.water_depth = 0;
+                if tile.elevation == 0 {
+                    tile.water_depth = 0;
+                }
                 tile.soil_moisture = 0;
                 continue;
             }
@@ -58,6 +91,9 @@ pub fn update_hydrology(world: &mut World) {
     for y in 0..h {
         for x in 0..w {
             let idx = y * w + x;
+            if world.tiles[idx].kind == TileKind::HydroDam {
+                continue;
+            }
             let depth = world.tiles[idx].water_depth;
             if depth == 0 {
                 continue;
@@ -77,6 +113,9 @@ pub fn update_hydrology(world: &mut World) {
                 if nx < w && ny < h {
                     let ni = ny * w + nx;
                     let nt = world.tiles[ni];
+                    if nt.kind == TileKind::HydroDam {
+                        continue;
+                    }
                     let nh = (nt.elevation as u16) * 10 + nt.water_depth;
                     if nh < h_cur {
                         let diff = h_cur - nh;
@@ -117,15 +156,139 @@ pub fn update_hydrology(world: &mut World) {
         }
     }
 
+    // HydroDam controlled release & power head computation
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y * w + x;
+            if world.tiles[idx].kind != TileKind::HydroDam {
+                world.tiles[idx].hydro_output = 0;
+                continue;
+            }
+            let dam_elev = world.tiles[idx].elevation;
+            let mut up_neighbors = [0usize; 4];
+            let mut up_count = 0usize;
+            let mut down_neighbors = [0usize; 4];
+            let mut down_count = 0usize;
+
+            for (nx, ny) in [
+                (x.wrapping_sub(1), y),
+                (x + 1, y),
+                (x, y.wrapping_sub(1)),
+                (x, y + 1),
+            ] {
+                if nx < w && ny < h {
+                    let ni = ny * w + nx;
+                    let nt = world.tiles[ni];
+                    if nt.kind == TileKind::HydroDam {
+                        continue;
+                    }
+                    if nt.elevation >= dam_elev {
+                        up_neighbors[up_count] = ni;
+                        up_count += 1;
+                    } else {
+                        down_neighbors[down_count] = ni;
+                        down_count += 1;
+                    }
+                }
+            }
+
+            if up_count == 0 || down_count == 0 {
+                world.tiles[idx].hydro_output = 0;
+                continue;
+            }
+
+            let mut reservoir: u16 = 0;
+            let mut max_up_h: u16 = 0;
+            for &ui in &up_neighbors[..up_count] {
+                let d = next_depth[ui];
+                reservoir = reservoir.saturating_add(d);
+                let uh = (world.tiles[ui].elevation as u16) * 10 + d;
+                if uh > max_up_h {
+                    max_up_h = uh;
+                }
+            }
+
+            let mut min_down_h: u16 = u16::MAX;
+            for &di in &down_neighbors[..down_count] {
+                let dh = (world.tiles[di].elevation as u16) * 10 + next_depth[di];
+                if dh < min_down_h {
+                    min_down_h = dh;
+                }
+            }
+
+            let release: u16 = if reservoir >= DAM_SPILLWAY_THRESHOLD {
+                DAM_BASE_RELEASE.saturating_add(reservoir - DAM_SPILLWAY_THRESHOLD)
+            } else {
+                reservoir.min(DAM_BASE_RELEASE)
+            };
+
+            let mut remaining = release;
+            for &ui in &up_neighbors[..up_count] {
+                if remaining == 0 {
+                    break;
+                }
+                let take = remaining.min(next_depth[ui]);
+                next_depth[ui] -= take;
+                remaining -= take;
+            }
+            let actual_release = release - remaining;
+
+            if actual_release > 0 {
+                let share = actual_release / (down_count as u16);
+                let rem = actual_release % (down_count as u16);
+                for (k, &di) in down_neighbors[..down_count].iter().enumerate() {
+                    let add = share + if k == 0 { rem } else { 0 };
+                    next_depth[di] = next_depth[di].saturating_add(add);
+                }
+            }
+
+            // Cap upstream reservoir depth at DAM_RESERVOIR_CAP, spilling any excess downstream
+            for &ui in &up_neighbors[..up_count] {
+                if next_depth[ui] > DAM_RESERVOIR_CAP {
+                    let overflow = next_depth[ui] - DAM_RESERVOIR_CAP;
+                    next_depth[ui] = DAM_RESERVOIR_CAP;
+                    next_depth[down_neighbors[0]] =
+                        next_depth[down_neighbors[0]].saturating_add(overflow);
+                }
+            }
+
+            let dam_head = max_up_h.saturating_sub(min_down_h);
+            world.tiles[idx].hydro_output = if actual_release > 0 && dam_head > 0 {
+                ((actual_release as u32 * dam_head as u32) / 2).clamp(10, 120)
+            } else {
+                0
+            };
+        }
+    }
+
     let dry: u8 = if world.temperature >= 30 { 2 } else { 1 };
-    for (i, tile) in world.tiles.iter_mut().enumerate() {
-        if tile.kind == TileKind::Water {
-            tile.water_depth = 0;
-            tile.soil_moisture = 0;
-        } else {
-            tile.water_depth = next_depth[i];
-            if tile.water_depth == 0 && tile.soil_moisture > 0 {
-                tile.soil_moisture = tile.soil_moisture.saturating_sub(dry);
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            let kind = world.tiles[i].kind;
+            let elev = world.tiles[i].elevation;
+            if kind == TileKind::Water {
+                let is_border = x == 0 || x == w - 1 || y == 0 || y == h - 1;
+                let is_sink = elev == 0
+                    || (is_border
+                        && ![
+                            (x.wrapping_sub(1), y),
+                            (x + 1, y),
+                            (x, y.wrapping_sub(1)),
+                            (x, y + 1),
+                        ]
+                        .into_iter()
+                        .any(|(nx, ny)| {
+                            nx < w && ny < h && world.tiles[ny * w + nx].elevation < elev
+                        }));
+                world.tiles[i].water_depth = if is_sink { 0 } else { next_depth[i] };
+                world.tiles[i].soil_moisture = 0;
+            } else {
+                world.tiles[i].water_depth = next_depth[i];
+                if world.tiles[i].water_depth == 0 && world.tiles[i].soil_moisture > 0 {
+                    world.tiles[i].soil_moisture =
+                        world.tiles[i].soil_moisture.saturating_sub(dry);
+                }
             }
         }
     }
