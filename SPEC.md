@@ -11,19 +11,20 @@
   - **Minimal Dependencies**: Only `serde`, `serde_json`, `rand`, and `rand_chacha`.
 
 ## Core Data Structures (`sim-core` — v3 Phase 1, 1 tile = 1m)
-- `TileKind` (`#[default] Empty`): `Empty`, `Water`, `Road`, `Avenue`, `Highway`, `Bridge`, `PowerLine`, `PowerPlant`, `HydroDam`, `WaterPump`, `WaterTower`, `FireHydrant`, `ZoneR`, `ZoneC`, `ZoneI`, `Park`, `FireStation`, `School`.
+- `TileKind` (`#[default] Empty`): `Empty`, `Water`, `Road`, `Avenue`, `Highway`, `Bridge`, `PowerLine`, `PowerPlant`, `HydroDam`, `WaterPump`, `WaterTower`, `FireHydrant`, `ZoneR`, `ZoneC`, `ZoneI`, `Park`, `FireStation`, `School`, `Hospital`, `GarbageFacility`.
 - `Tile` (compact): `kind: TileKind`, `elevation: u8`, `building_id: Option<u32>`, `powered: bool`, `watered: bool`, `traffic: u8`, `water_depth: u16`, `voltage: u8`, `water_pressure: u8`, `fire_intensity: u8`, `soil_moisture: u8` (`0..=100`), `congestion: u8` (`0..=200`).
 - `CoarseGrid` (`CHUNK_SIZE = 8`, `coarse_w = width.div_ceil(8)`, `coarse_h = height.div_ceil(8)`): stores `pollution: Vec<u8>` and `land_value: Vec<u8>` (default `50`), accessed via `World::coarse_idx`, `pollution_at`, `land_value_at`. `update_environment` runs entirely on `CoarseGrid`.
 - Active Chunks (`active_hydro_chunks`, `active_fire_chunks`, length `coarse_w * coarse_h`): `hydrology` and `fire` only process active chunks (+1-chunk halo for cross-border flow/spread), early-exit when none are active, and clear flags once dry/extinguished.
 - Scale-Aware Terrain (`terrain.rs`): pure integer bilinear interpolation (no `f32`) with `river_half_width = (width.min(height) / 64).clamp(2, 12)` and monotonically non-increasing river elevation from highland to outlet (`0`).
-- `Building` (`building.rs`): `id: u32`, `kind: TileKind`, `x: usize`, `y: usize`, `w: u16`, `h: u16`, `floors: u8`, `powered: bool`, `watered: bool`, `water_storage: u8`, `hydro_output: u32`. Stored in `World::buildings: Vec<Building>` with `next_building_id: u32`.
+- `Building` (`building.rs`): `id: u32`, `kind: TileKind`, `x: usize`, `y: usize`, `w: u16`, `h: u16`, `floors: u8`, `powered: bool`, `watered: bool`, `water_storage: u8`, `hydro_output: u32`, `damage: u8` (`0..=100`, `#[serde(default)]`). Effective capacity/output scales by `(100 - damage) / 100`; burning buildings accumulate `+15` damage/tick and are destroyed at `damage >= 100`. Stored in `World::buildings: Vec<Building>` with `next_building_id: u32`.
 - Footprint validation (`validate_footprint`, 1 tile = 1m):
   - Fixed: `FireHydrant` (`1x1`, f=1), `WaterTower` (`4x4`, f=1), `WaterPump` (`6x6`, f=1), `PowerPlant` (`12x12`, f=1).
   - Roads: `Road` (min dim `4`), `Avenue` (min dim `8`), `Highway` (min dim `12`), `Bridge` (min dim in `{4, 8, 12}`, max dim `<= 96`).
-  - Min–Max: `ZoneR`/`ZoneC`/`ZoneI` (`6..=24` x `6..=24`, `floors 1..=30`), `Park` (`4..=48` x `4..=48`, f=1), `School`/`FireStation` (`8..=20` x `8..=20`, `floors 1..=4`), `HydroDam` (min dim `4..=8`, max dim `8..=48`, f=1).
+  - Min–Max: `ZoneR`/`ZoneC`/`ZoneI` (`6..=24` x `6..=24`, `floors 1..=30`), `Park` (`4..=48` x `4..=48`, f=1), `School`/`FireStation`/`Hospital` (`8..=20` x `8..=20`, `floors 1..=4`), `GarbageFacility` (`6..=16` x `6..=16`, f=1), `HydroDam` (min dim `4..=8`, max dim `8..=48`, f=1).
 - `Command`:
   - `Build { x, y, w, h, floors, kind }` — validates bounds, footprint, no overlapping `building_id`, terrain (`Water` only for `Bridge`/`HydroDam`), deducts `unit_cost * area * floors + high_rise_surcharge`, stamps `tile.kind` and `tile.building_id = Some(id)`.
   - `UpgradeFloors { building_id, target_floors }` — validates `target_floors > b.floors` and within max floors; deducts `mobilization_fee (50 + 2*area) + (delta_base * 135) / 100 + surcharge_delta`.
+  - `Repair { building_id }` — validates `damage > 0`; deducts `(base_build_cost * damage / 100).max(10)`, resets `damage = 0`, and invalidates utility caches if applicable.
   - `Bulldoze { x, y }` — removes entire `Building` footprint (restoring `Water` for `Bridge`/`HydroDam`, else `Empty`).
   - `Step { ticks }`, `SetTaxRate { rate }`, `IssueBond { amount }`, `RepayBond { amount }`.
 - Building-level scaling: Economy (`ZoneR` residents `area*floors/2`, `ZoneC` jobs `area*floors/3`, `ZoneI` jobs `area*floors/2`, `School` capacity `area*floors*2`, upkeep), Power (`area*floors` + HVAC + high-rise surcharge when `floors > 5`), Water (`min_water_pressure = 10 + floors * 2`), `HydroDam` (`dam_length * dam_head`), and `FireHydrant` (`1x1`, watered `-8`/tick within Manhattan radius `8`).
@@ -111,7 +112,7 @@ Each tick increments `tick += 1`, advances `rng` by one `u64`, and runs:
 ## `sim-api` & `sim-cli` Contracts (v3)
 - **`Session`**: wraps `world: World` and `seed: u64` (`new`, `with_terrain`, `to_json`, `from_json` with `SAVE_VERSION = 3` and `World::validate_invariants()`).
 - **`apply_json_command(&mut self, json: &str) -> Result<ActionAck, String>`**: accepts a single v3 `Command` (`Build { x, y, w, h, floors, kind }`, `UpgradeFloors { building_id, target_floors }`, `Bulldoze`, `Step`, `SetTaxRate`, `IssueBond`, `RepayBond`) or JSON array; returns `ActionAck { applied, tick, funds }`.
-- **`get_summary(&self) -> CitySummary`**: includes `building_count`, `fire_hydrant_count`, `highway_count`, `rci_counts`, `unpowered_zones`, `unwatered_zones`, `congested_roads`, `avg_land_value`/`avg_pollution` (from `CoarseGrid`), `workforce`, `jobs_available`, `employed`, `unemployed`, `housing_affordability`, weather, economy, and utility metrics.
+- **`get_summary(&self) -> CitySummary`**: includes `building_count`, `fire_hydrant_count`, `highway_count`, `rci_counts`, `unpowered_zones`, `unwatered_zones`, `congested_roads`, `avg_land_value`/`avg_pollution` (from `CoarseGrid`), `workforce`, `jobs_available`, `employed`, `unemployed`, `housing_affordability`, `health_coverage`, `garbage_coverage`, weather, economy, and utility metrics.
 - **`inspect_region(&self, x, y, radius) -> RegionView`**: clamped square slice `{ x0, y0, width, height, tiles: Vec<RegionTile> }` exposing fine-tile state plus `building_id`, `pollution` (`pollution_at`), and `land_value` (`land_value_at`).
 - **`get_snapshot(&self) -> WorldSnapshot`**: large-map friendly (`1024x1024`) snapshot exposing global metadata, `buildings: Vec<BuildingView>`, and `coarse_layers: CoarseLayers` (`chunk_size = 8`, `coarse_w`, `coarse_h`, `pollutions`, `land_values`).
 - **`sim-cli` Flags & NDJSON Behavior**:

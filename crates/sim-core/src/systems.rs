@@ -19,6 +19,26 @@ pub const BASE_LAND_VALUE: u8 = 50;
 pub const ZONE_GROWTH_INTERVAL: u64 = 5;
 pub const ECONOMY_INTERVAL: u64 = 10;
 pub const SCHOOL_RADIUS: usize = 24;
+pub const HOSPITAL_BASE_RADIUS: usize = 16;
+
+#[inline]
+pub fn hospital_radius(b: &Building) -> usize {
+    HOSPITAL_BASE_RADIUS + ((b.w.max(b.h) as usize) / 2) + (b.floors as usize) * 4
+}
+
+pub fn is_zone_r_covered_by_hospital(world: &World, rb: &Building) -> bool {
+    let rcx = rb.x + (rb.w as usize) / 2;
+    let rcy = rb.y + (rb.h as usize) / 2;
+    world.buildings.iter().any(|hb| {
+        if hb.kind != TileKind::Hospital || !hb.powered || !hb.watered || hb.damage >= 100 {
+            return false;
+        }
+        let hcx = hb.x + (hb.w as usize) / 2;
+        let hcy = hb.y + (hb.h as usize) / 2;
+        let rad = (hospital_radius(hb) * hb.effective_ratio() as usize) / 100;
+        rcx.abs_diff(hcx) + rcy.abs_diff(hcy) <= rad
+    })
+}
 
 fn neighbors(w: usize, h: usize, x: usize, y: usize) -> impl Iterator<Item = (usize, usize)> {
     [
@@ -44,6 +64,8 @@ fn is_power_conductive(kind: TileKind) -> bool {
             | TileKind::ZoneI
             | TileKind::FireStation
             | TileKind::School
+            | TileKind::Hospital
+            | TileKind::GarbageFacility
     )
 }
 
@@ -62,12 +84,18 @@ fn is_water_conductive(kind: TileKind) -> bool {
             | TileKind::ZoneI
             | TileKind::FireStation
             | TileKind::School
+            | TileKind::Hospital
     )
 }
 
 fn consumer_tier(kind: TileKind) -> u8 {
     match kind {
-        TileKind::WaterPump | TileKind::WaterTower | TileKind::FireStation | TileKind::School => 1,
+        TileKind::WaterPump
+        | TileKind::WaterTower
+        | TileKind::FireStation
+        | TileKind::School
+        | TileKind::Hospital
+        | TileKind::GarbageFacility => 1,
         TileKind::ZoneR => 2,
         TileKind::ZoneC | TileKind::ZoneI => 3,
         _ => 0,
@@ -89,8 +117,9 @@ pub fn building_power_demand(b: &Building, temperature: i8) -> u32 {
     };
     match b.kind {
         TileKind::WaterPump => area * 4,
-        TileKind::WaterTower => area * 2,
+        TileKind::WaterTower | TileKind::GarbageFacility => area * 2,
         TileKind::FireStation | TileKind::School => area * floors * 2,
+        TileKind::Hospital => area * floors * 3,
         TileKind::ZoneR | TileKind::ZoneC => area * floors + hvac + high_rise,
         TileKind::ZoneI => area * floors * 2 + high_rise,
         _ => 0,
@@ -366,9 +395,9 @@ pub fn update_power(world: &mut World) {
                 let overloaded = assigned_load.iter().enumerate().any(|(slot, &load)| {
                     let pb = &world.buildings[plants[slot]];
                     let cap = if pb.kind == TileKind::HydroDam {
-                        pb.hydro_output
+                        pb.scale_by_health(pb.hydro_output)
                     } else {
-                        PLANT_CAPACITY
+                        pb.scale_by_health(PLANT_CAPACITY)
                     };
                     !tripped[slot] && load > cap
                 });
@@ -416,9 +445,9 @@ pub fn update_power(world: &mut World) {
             for (slot, &load) in assigned_load.iter().enumerate() {
                 let pb = &world.buildings[plants[slot]];
                 let cap = if pb.kind == TileKind::HydroDam {
-                    pb.hydro_output
+                    pb.scale_by_health(pb.hydro_output)
                 } else {
-                    PLANT_CAPACITY
+                    pb.scale_by_health(PLANT_CAPACITY)
                 };
                 if !tripped[slot] && load > cap {
                     tripped[slot] = true;
@@ -533,6 +562,10 @@ pub fn update_water(world: &mut World) {
     }
 
     let mut served = vec![0usize; active_pumps.len()];
+    let pump_caps: Vec<usize> = active_pumps
+        .iter()
+        .map(|&bidx| world.buildings[bidx].scale_by_health(PUMP_CAPACITY as u32) as usize)
+        .collect();
 
     for (slot, &bidx) in active_pumps.iter().enumerate() {
         let b = &world.buildings[bidx];
@@ -549,7 +582,7 @@ pub fn update_water(world: &mut World) {
         while cur < water_buckets[p].len() {
             let (tile_idx, pump_slot) = water_buckets[p][cur];
             cur += 1;
-            if water_seen[tile_idx] == stamp || served[pump_slot] >= PUMP_CAPACITY {
+            if water_seen[tile_idx] == stamp || served[pump_slot] >= pump_caps[pump_slot] {
                 continue;
             }
             water_seen[tile_idx] = stamp;
@@ -559,7 +592,7 @@ pub fn update_water(world: &mut World) {
             world.tiles[tile_idx].water_pressure = pressure;
             world.tiles[tile_idx].watered = pressure >= MIN_PRESSURE;
 
-            if served[pump_slot] >= PUMP_CAPACITY {
+            if served[pump_slot] >= pump_caps[pump_slot] {
                 continue;
             }
 
@@ -650,6 +683,11 @@ pub fn update_environment(world: &mut World) {
                 let cy = (b.y + (b.h as usize) / 2) / crate::world::CHUNK_SIZE;
                 coarse_emit[cy * cw + cx] =
                     coarse_emit[cy * cw + cx].saturating_add(24 + (b.floors as u32) * 2);
+            }
+            TileKind::GarbageFacility => {
+                let cx = (b.x + (b.w as usize) / 2) / crate::world::CHUNK_SIZE;
+                let cy = (b.y + (b.h as usize) / 2) / crate::world::CHUNK_SIZE;
+                coarse_emit[cy * cw + cx] = coarse_emit[cy * cw + cx].saturating_add(28);
             }
             TileKind::Road | TileKind::Avenue | TileKind::Highway | TileKind::Bridge => {
                 for dy in (0..(b.h as usize)).step_by(4) {
@@ -801,6 +839,24 @@ pub fn update_environment(world: &mut World) {
                     }
                 }
             }
+            TileKind::GarbageFacility => {
+                let gcx = (b.x + (b.w as usize) / 2) / crate::world::CHUNK_SIZE;
+                let gcy = (b.y + (b.h as usize) / 2) / crate::world::CHUNK_SIZE;
+                for dy in -2isize..=2 {
+                    for dx in -2isize..=2 {
+                        let d = dx.abs() + dy.abs();
+                        if d > 2 {
+                            continue;
+                        }
+                        let tx = gcx as isize + dx;
+                        let ty = gcy as isize + dy;
+                        if tx >= 0 && ty >= 0 && (tx as usize) < cw && (ty as usize) < ch {
+                            let ci = ty as usize * cw + tx as usize;
+                            coarse_park_bonus[ci] -= if d <= 1 { 20 } else { 10 };
+                        }
+                    }
+                }
+            }
             TileKind::School
                 if b.powered
                     && b.watered
@@ -828,6 +884,18 @@ pub fn update_environment(world: &mut World) {
                 }
             }
             _ => {}
+        }
+    }
+
+    // Mild pollution pressure on residential/commercial chunks when city garbage_coverage < 80
+    if world.residents > 0 && world.garbage_coverage < 80 {
+        let extra_pol = ((80 - world.garbage_coverage) / 10).max(1);
+        for b in &world.buildings {
+            if matches!(b.kind, TileKind::ZoneR | TileKind::ZoneC) {
+                let ci = world.coarse_idx(b.x + (b.w as usize) / 2, b.y + (b.h as usize) / 2);
+                world.coarse.pollution[ci] =
+                    world.coarse.pollution[ci].saturating_add(extra_pol);
+            }
         }
     }
 
@@ -863,12 +931,18 @@ fn recompute_population_and_demand(world: &mut World) {
     let mut zone_r_count: u32 = 0;
     let mut has_active_power = false;
     let mut has_active_water = false;
+    let mut total_garbage_cap: u32 = 0;
+    let mut health_covered_res: u32 = 0;
 
     for b in &world.buildings {
         let floor_area = b.area() * (b.floors as u32);
         match b.kind {
             TileKind::ZoneR => {
-                residents = residents.saturating_add(floor_area / 2);
+                let res = b.scale_by_health(floor_area / 2);
+                residents = residents.saturating_add(res);
+                if res > 0 && is_zone_r_covered_by_hospital(world, b) {
+                    health_covered_res = health_covered_res.saturating_add(res);
+                }
                 let cx = b.x + (b.w as usize) / 2;
                 let cy = b.y + (b.h as usize) / 2;
                 let lv = world.land_value_at(cx, cy);
@@ -876,18 +950,22 @@ fn recompute_population_and_demand(world: &mut World) {
                 zone_r_count += 1;
             }
             TileKind::ZoneC => {
-                let cap = floor_area / 3;
+                let cap = b.scale_by_health(floor_area / 3);
                 c_jobs = c_jobs.saturating_add(cap);
                 if b.powered && b.watered {
                     active_c_jobs = active_c_jobs.saturating_add(cap);
                 }
             }
             TileKind::ZoneI => {
-                let cap = floor_area / 2;
+                let cap = b.scale_by_health(floor_area / 2);
                 i_jobs = i_jobs.saturating_add(cap);
                 if b.powered && b.watered {
                     active_i_jobs = active_i_jobs.saturating_add(cap);
                 }
+            }
+            TileKind::GarbageFacility if b.powered => {
+                total_garbage_cap =
+                    total_garbage_cap.saturating_add(b.scale_by_health(b.area() * 8));
             }
             TileKind::PowerPlant | TileKind::HydroDam if b.powered => {
                 has_active_power = true;
@@ -898,6 +976,17 @@ fn recompute_population_and_demand(world: &mut World) {
             _ => {}
         }
     }
+
+    let health_coverage = if residents == 0 {
+        0
+    } else {
+        ((health_covered_res as u64 * 100) / residents as u64).min(100) as u8
+    };
+    let garbage_coverage = if residents == 0 {
+        100
+    } else {
+        ((total_garbage_cap as u64 * 100) / residents as u64).min(100) as u8
+    };
 
     let jobs = c_jobs.saturating_add(i_jobs);
     let jobs_available = active_c_jobs.saturating_add(active_i_jobs);
@@ -953,6 +1042,8 @@ fn recompute_population_and_demand(world: &mut World) {
     world.unemployed = unemployed;
     world.unemployment_rate = unemployment_rate;
     world.housing_affordability = housing_affordability;
+    world.health_coverage = health_coverage;
+    world.garbage_coverage = garbage_coverage;
     world.r_demand = r_demand;
     world.c_demand = c_demand;
     world.i_demand = i_demand;
@@ -987,7 +1078,9 @@ pub fn update_zones_and_economy(world: &mut World) {
                     let cy = b.y + (b.h as usize) / 2;
                     let lv = world.land_value_at(cx, cy);
                     let local_aff = local_housing_affordability(lv, tax_rate);
-                    let mut c = (20 + (r_demand as i32 / 2) + (lv as i32 / 6)).clamp(5, 85);
+                    let health_boost = (world.health_coverage as i32) / 10;
+                    let mut c =
+                        (20 + (r_demand as i32 / 2) + (lv as i32 / 6) + health_boost).clamp(5, 90);
                     if local_aff < 40 {
                         c = (c * (local_aff as i32 + 5) / 55).clamp(2, 25);
                     }
@@ -1042,6 +1135,8 @@ pub fn update_zones_and_economy(world: &mut World) {
                 TileKind::HydroDam => upkeep += 5,
                 TileKind::School => upkeep += 8,
                 TileKind::FireStation => upkeep += 10,
+                TileKind::Hospital => upkeep += 12,
+                TileKind::GarbageFacility => upkeep += 6,
                 TileKind::WaterPump => upkeep += 12,
                 TileKind::PowerPlant => upkeep += 20,
                 _ => {}
@@ -1064,7 +1159,7 @@ pub fn update_zones_and_economy(world: &mut World) {
                 .iter()
                 .map(|b| {
                     if b.kind == TileKind::ZoneR {
-                        (b.area() * b.floors as u32) / 2
+                        b.scale_by_health((b.area() * b.floors as u32) / 2)
                     } else {
                         0
                     }
@@ -1082,7 +1177,7 @@ pub fn update_zones_and_economy(world: &mut World) {
                         crate::hydrology::POWER_FLOOD_THRESHOLD,
                     )
                 {
-                    let mut seats = sb.area() * (sb.floors as u32) * 2;
+                    let mut seats = sb.scale_by_health(sb.area() * (sb.floors as u32) * 2);
                     let scx = sb.x + (sb.w as usize) / 2;
                     let scy = sb.y + (sb.h as usize) / 2;
                     for (bi, rb) in world.buildings.iter().enumerate() {
@@ -1114,7 +1209,7 @@ pub fn update_zones_and_economy(world: &mut World) {
 
             for b in &world.buildings {
                 if b.kind == TileKind::ZoneR {
-                    let res = (b.area() * b.floors as u32) / 2;
+                    let res = b.scale_by_health((b.area() * b.floors as u32) / 2);
                     if res == 0 {
                         continue;
                     }
@@ -1146,7 +1241,13 @@ pub fn update_zones_and_economy(world: &mut World) {
                         unaffordable_res += res;
                     }
                     lv_weighted += (lv as u64) * (res as u64);
-                    pol_weighted += (world.pollution_at(cx, cy) as u64) * (res as u64);
+                    let raw_pol = world.pollution_at(cx, cy) as u64;
+                    let eff_pol = if is_zone_r_covered_by_hospital(world, b) {
+                        raw_pol / 2
+                    } else {
+                        raw_pol
+                    };
+                    pol_weighted += eff_pol * (res as u64);
                 }
             }
 
@@ -1158,6 +1259,12 @@ pub fn update_zones_and_economy(world: &mut World) {
             let avg_lv = (lv_weighted / res_total as u64) as i32;
             let avg_pol = (pol_weighted / res_total as u64) as i32;
             let unaffordable_penalty = ((unaffordable_res as u64 * 8) / res_total as u64) as i32;
+            let health_bonus = ((world.health_coverage as i32) * 10) / 100;
+            let garbage_penalty = if world.garbage_coverage < 80 {
+                ((80 - world.garbage_coverage as i32) / 5).min(16)
+            } else {
+                0
+            };
             let congestion_penalty = if world.avg_congestion > 60 {
                 ((world.avg_congestion as i32 - 60) / 10).min(10)
             } else {
@@ -1169,9 +1276,11 @@ pub fn update_zones_and_economy(world: &mut World) {
                 + (watered_pct * 15) / 100
                 + (safe_pct * 15) / 100
                 + (edu_pct * 10) / 100
+                + health_bonus
                 + (7 - world.tax_rate as i32) * 3
                 - (world.unemployment_rate as i32) / 3
                 - unaffordable_penalty
+                - garbage_penalty
                 - congestion_penalty
                 + (avg_lv - 50) / 5
                 - avg_pol / 5;

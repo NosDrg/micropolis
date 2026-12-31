@@ -21,6 +21,8 @@ pub enum TileKind {
     Park,
     FireStation,
     School,
+    Hospital,
+    GarbageFacility,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

@@ -275,7 +275,7 @@ pub fn update_traffic(world: &mut World) {
     for b in &world.buildings {
         match b.kind {
             TileKind::ZoneR => {
-                let residents = (b.area() * b.floors as u32) / 2;
+                let residents = b.scale_by_health((b.area() * b.floors as u32) / 2);
                 if residents > 0 {
                     if let Some(entry) =
                         building_entry_tile(world, b.x, b.y, b.w as usize, b.h as usize)
@@ -292,11 +292,12 @@ pub fn update_traffic(world: &mut World) {
                     building_entry_tile(world, b.x, b.y, b.w as usize, b.h as usize)
                 {
                     let floor_area = b.area() * (b.floors as u32);
-                    let cap = if b.kind == TileKind::ZoneC {
+                    let raw_cap = if b.kind == TileKind::ZoneC {
                         floor_area / 3
                     } else {
                         floor_area / 2
                     };
+                    let cap = b.scale_by_health(raw_cap);
                     workplaces.insert(
                         b.id,
                         WorkplaceState {

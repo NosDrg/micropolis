@@ -8,6 +8,7 @@ pub const POWER_FIRE_THRESHOLD: u8 = 50;
 pub const FIRE_SPREAD_THRESHOLD: u8 = 30;
 pub const FIRE_DAMAGE_THRESHOLD: u8 = 60;
 pub const FIRE_DAMAGE_INTERVAL: u64 = 5;
+pub const FIRE_BUILDING_DAMAGE_PER_TICK: u8 = 15;
 pub const MAX_FIRE_TRAVEL_COST: u32 = 80;
 pub const FAST_RESPONSE_COST: u32 = 40;
 pub const FULL_SUPPRESSION: u8 = 20;
@@ -68,7 +69,13 @@ fn fire_road_step_cost(t: &Tile) -> u32 {
 pub fn is_flammable(kind: TileKind) -> bool {
     matches!(
         kind,
-        TileKind::ZoneR | TileKind::ZoneC | TileKind::ZoneI | TileKind::PowerPlant | TileKind::School
+        TileKind::ZoneR
+            | TileKind::ZoneC
+            | TileKind::ZoneI
+            | TileKind::PowerPlant
+            | TileKind::School
+            | TileKind::Hospital
+            | TileKind::GarbageFacility
     )
 }
 
@@ -412,28 +419,76 @@ pub fn update_fire(world: &mut World) {
         }
     }
 
-    if world.tick > 0 && world.tick % FIRE_DAMAGE_INTERVAL == 0 {
-        for b in &mut world.buildings {
-            if !matches!(b.kind, TileKind::ZoneR | TileKind::ZoneC | TileKind::ZoneI)
-                || b.floors <= 1
-            {
-                continue;
-            }
-            let mut damaged = false;
-            'check: for dy in 0..(b.h as usize) {
-                for dx in 0..(b.w as usize) {
-                    if world.tiles[(b.y + dy) * w + (b.x + dx)].fire_intensity
-                        >= FIRE_DAMAGE_THRESHOLD
-                    {
-                        damaged = true;
-                        break 'check;
-                    }
+    // Accumulate deterministic fire damage on burning buildings; destroy only when damage >= 100
+    let mut destroyed_indices = Vec::new();
+    let mut utility_damaged = false;
+    for (bi, b) in world.buildings.iter_mut().enumerate() {
+        let mut burning = false;
+        'burn_chk: for dy in 0..(b.h as usize) {
+            for dx in 0..(b.w as usize) {
+                if world.tiles[(b.y + dy) * w + (b.x + dx)].fire_intensity > 0 {
+                    burning = true;
+                    break 'burn_chk;
                 }
             }
-            if damaged {
-                b.floors -= 1;
+        }
+        if burning {
+            b.damage = b.damage.saturating_add(FIRE_BUILDING_DAMAGE_PER_TICK).min(100);
+            if matches!(
+                b.kind,
+                TileKind::PowerPlant | TileKind::HydroDam | TileKind::WaterPump
+            ) {
+                utility_damaged = true;
+            }
+            if b.damage >= 100 {
+                destroyed_indices.push(bi);
             }
         }
+    }
+
+    if utility_damaged {
+        world.power_version = world.power_version.wrapping_add(1);
+        world.water_version = world.water_version.wrapping_add(1);
+    }
+
+    if !destroyed_indices.is_empty() {
+        for &bi in destroyed_indices.iter().rev() {
+            let b = world.buildings.remove(bi);
+            let restore_water = matches!(b.kind, TileKind::Bridge | TileKind::HydroDam);
+            for dy in 0..(b.h as usize) {
+                for dx in 0..(b.w as usize) {
+                    let idx = (b.y + dy) * w + (b.x + dx);
+                    let old = world.tiles[idx];
+                    world.tiles[idx] = if restore_water {
+                        Tile {
+                            kind: TileKind::Water,
+                            elevation: old.elevation,
+                            water_depth: old.water_depth,
+                            ..Tile::default()
+                        }
+                    } else {
+                        Tile {
+                            elevation: old.elevation,
+                            ..Tile::default()
+                        }
+                    };
+                }
+            }
+            if matches!(
+                b.kind,
+                TileKind::Road
+                    | TileKind::Avenue
+                    | TileKind::Highway
+                    | TileKind::Bridge
+                    | TileKind::ZoneR
+                    | TileKind::ZoneC
+                    | TileKind::ZoneI
+            ) {
+                world.road_version = world.road_version.wrapping_add(1);
+            }
+        }
+        world.power_version = world.power_version.wrapping_add(1);
+        world.water_version = world.water_version.wrapping_add(1);
     }
 
     world.scratch.next_fire = next_fire;

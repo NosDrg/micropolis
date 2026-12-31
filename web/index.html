@@ -98,6 +98,8 @@
             <option value="Park">Park (4–48m, 1F)</option>
             <option value="School">School (8–20m, 1–4F)</option>
             <option value="FireStation">FireStation (8–20m, 1–4F)</option>
+            <option value="Hospital">Hospital (8–20m, 1–4F)</option>
+            <option value="GarbageFacility">GarbageFacility (6–16m, 1F)</option>
             <option value="PowerPlant">PowerPlant (12×12m)</option>
             <option value="WaterPump">WaterPump (6×6m)</option>
             <option value="WaterTower">WaterTower (4×4m)</option>
@@ -175,6 +177,7 @@
       <div class="grid" id="b-info" style="margin-bottom:8px"></div>
       <div id="b-diag"></div>
       <div class="btn-row" style="margin-top:8px">
+        <button id="repairBtn" style="display:none;background:#9e6a03;border-color:#d29922" onclick="repairSelected()">Repair</button>
         <button class="primary" onclick="upgradeSelected()">Upgrade +1 Floor</button>
         <button class="danger" onclick="bulldozeSelected()">Bulldoze</button>
       </div>
@@ -193,7 +196,8 @@ const COLORS = {
   Road: '#484f58', Avenue: '#6e7681', Highway: '#8b949e', Bridge: '#a5d6ff',
   PowerPlant: '#f85149', PowerLine: '#f0883e', HydroDam: '#79c0ff',
   WaterPump: '#1f6feb', WaterTower: '#388bfd', FireHydrant: '#ff7b72',
-  Park: '#238636', School: '#bc8cff', FireStation: '#ff4d4f'
+  Park: '#238636', School: '#bc8cff', FireStation: '#ff4d4f',
+  Hospital: '#ff6b9d', GarbageFacility: '#8b6f47'
 };
 
 const FIXED_SIZES = {
@@ -201,7 +205,7 @@ const FIXED_SIZES = {
 };
 
 const MAX_FLOORS = {
-  ZoneR: 30, ZoneC: 30, ZoneI: 30, School: 4, FireStation: 4
+  ZoneR: 30, ZoneC: 30, ZoneI: 30, School: 4, FireStation: 4, Hospital: 4
 };
 
 let terrain = null, snapshot = null, summary = null;
@@ -392,8 +396,11 @@ function validateFootprint(kind, x, y, w, h, floors) {
     return (w >= 6 && w <= 24 && h >= 6 && h <= 24 && floors >= 1 && floors <= 30) ? null : `${kind} must be 6–24m × 6–24m (1–30F)`;
   }
   if (kind === 'Park') return (w >= 4 && w <= 48 && h >= 4 && h <= 48 && floors === 1) ? null : 'Park must be 4–48m × 4–48m';
-  if (['School', 'FireStation'].includes(kind)) {
+  if (['School', 'FireStation', 'Hospital'].includes(kind)) {
     return (w >= 8 && w <= 20 && h >= 8 && h <= 20 && floors >= 1 && floors <= 4) ? null : `${kind} must be 8–20m × 8–20m (1–4F)`;
+  }
+  if (kind === 'GarbageFacility') {
+    return (w >= 6 && w <= 16 && h >= 6 && h <= 16 && floors === 1) ? null : 'GarbageFacility must be 6–16m × 6–16m (1F)';
   }
   if (kind === 'HydroDam') return (mn >= 4 && mn <= 8 && mx >= 8 && mx <= 48 && floors === 1) ? null : 'HydroDam must be 4–8m × 8–48m';
   return null;
@@ -615,6 +622,13 @@ async function handleLoadFile(input) {
   }
 }
 
+function repairSelected() {
+  if (!selectedId || !snapshot) return;
+  const b = snapshot.buildings.find(x => x.id === selectedId);
+  if (!b || !b.damage) return;
+  postCommand({ Repair: { building_id: b.id } }, `Repaired #${b.id}`);
+}
+
 function upgradeSelected() {
   if (!selectedId || !snapshot) return;
   const b = snapshot.buildings.find(x => x.id === selectedId);
@@ -639,6 +653,8 @@ function updateHUD() {
     ['Jobs', summary.jobs.toLocaleString()],
     ['Unemp.', summary.unemployment_rate + '%'],
     ['Happiness', summary.happiness + '/100'],
+    ['Health', summary.health_coverage + '%'],
+    ['Garbage', summary.garbage_coverage + '%'],
     ['R/C/I Dem', `${summary.r_demand}/${summary.c_demand}/${summary.i_demand}`],
     ['Congestion', summary.avg_congestion],
     ['Season', `${summary.season} ${summary.temperature}°C`],
@@ -671,6 +687,11 @@ function updateInspector() {
     ['Power', b.powered ? '<span class="ok-txt">ON</span>' : '<span class="warn">OFF</span>'],
     ['Water', b.watered ? '<span class="ok-txt">ON</span>' : '<span class="warn">OFF</span>']
   ];
+  if (b.damage > 0) {
+    rows.push(['Damage', `<span class="warn">${b.damage}%</span>`]);
+  }
+  const repairBtn = document.getElementById('repairBtn');
+  if (repairBtn) repairBtn.style.display = b.damage > 0 ? 'inline-block' : 'none';
   if (diag) {
     rows.push(['Pollution', diag.local_pollution]);
     rows.push(['Land Value', diag.local_land_value]);

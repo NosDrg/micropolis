@@ -10,7 +10,7 @@ pub mod weather;
 pub mod world;
 
 pub use building::{
-    build_cost, high_rise_surcharge, max_floors, unit_cost, upgrade_floors_cost,
+    build_cost, high_rise_surcharge, max_floors, repair_cost, unit_cost, upgrade_floors_cost,
     validate_footprint, Building,
 };
 pub use command::Command;
@@ -1697,5 +1697,260 @@ mod tests {
         assert_eq!(orig.housing_affordability, reloaded.housing_affordability);
         assert_eq!(orig.avg_congestion, reloaded.avg_congestion);
         assert_eq!(orig.commuters, reloaded.commuters);
+    }
+
+    #[test]
+    fn building_damage_scales_capacity_and_repair_restores() {
+        let mut w = World::new(32, 32, 501);
+        w.funds = 100_000;
+        w.apply_command(Command::Build {
+            x: 4,
+            y: 4,
+            w: 10,
+            h: 10,
+            floors: 2,
+            kind: TileKind::ZoneR,
+        })
+        .unwrap();
+        let bid = w.buildings[0].id;
+        w.step(1);
+        assert_eq!(w.residents, 100);
+        assert_eq!(w.buildings[0].damage, 0);
+
+        // Ignite building and step 2 ticks => damage accumulates (+15/tick = 30) without instant deletion
+        w.ignite(4, 4, 60).unwrap();
+        w.step(2);
+        assert_eq!(w.buildings.len(), 1);
+        let dmg = w.buildings[0].damage;
+        assert!(dmg >= 30 && dmg < 100, "expected partial damage, got {dmg}");
+        assert!(
+            w.residents < 100,
+            "expected damaged ZoneR to have reduced effective residents, got {}",
+            w.residents
+        );
+
+        // Extinguish fire and repair building
+        for t in &mut w.tiles {
+            t.fire_intensity = 0;
+        }
+        w.active_fire_chunks.fill(false);
+        let funds_before = w.funds;
+        w.apply_command(Command::Repair { building_id: bid })
+            .unwrap();
+        assert!(w.funds < funds_before, "Repair must deduct funds");
+        assert_eq!(w.buildings[0].damage, 0);
+        w.step(1);
+        assert_eq!(w.residents, 100);
+    }
+
+    #[test]
+    fn hospital_coverage_boosts_health_and_happiness() {
+        let build_base = |with_hospital: bool| {
+            let mut w = World::new(64, 32, 502);
+            w.funds = 2_000_000;
+            w.apply_command(Command::Build {
+                x: 0,
+                y: 0,
+                w: 12,
+                h: 12,
+                floors: 1,
+                kind: TileKind::PowerPlant,
+            })
+            .unwrap();
+            w.apply_command(Command::Build {
+                x: 12,
+                y: 0,
+                w: 6,
+                h: 6,
+                floors: 1,
+                kind: TileKind::WaterPump,
+            })
+            .unwrap();
+            w.apply_command(Command::Build {
+                x: 12,
+                y: 6,
+                w: 6,
+                h: 2,
+                floors: 1,
+                kind: TileKind::Water,
+            })
+            .unwrap();
+            w.apply_command(Command::Build {
+                x: 18,
+                y: 0,
+                w: 8,
+                h: 8,
+                floors: 2,
+                kind: TileKind::ZoneR,
+            })
+            .unwrap();
+            if with_hospital {
+                w.apply_command(Command::Build {
+                    x: 26,
+                    y: 0,
+                    w: 8,
+                    h: 8,
+                    floors: 2,
+                    kind: TileKind::Hospital,
+                })
+                .unwrap();
+            }
+            w.step(10);
+            w
+        };
+
+        let no_hosp = build_base(false);
+        let with_hosp = build_base(true);
+        assert_eq!(no_hosp.health_coverage, 0);
+        assert_eq!(with_hosp.health_coverage, 100);
+        assert!(
+            with_hosp.happiness > no_hosp.happiness,
+            "expected hospital happiness ({}) > no hospital ({})",
+            with_hosp.happiness,
+            no_hosp.happiness
+        );
+    }
+
+    #[test]
+    fn garbage_facility_raises_coverage_and_happiness() {
+        let build_base = |with_garbage: bool| {
+            let mut w = World::new(64, 32, 503);
+            w.funds = 2_000_000;
+            w.apply_command(Command::Build {
+                x: 0,
+                y: 0,
+                w: 12,
+                h: 12,
+                floors: 1,
+                kind: TileKind::PowerPlant,
+            })
+            .unwrap();
+            w.apply_command(Command::Build {
+                x: 12,
+                y: 0,
+                w: 6,
+                h: 6,
+                floors: 1,
+                kind: TileKind::WaterPump,
+            })
+            .unwrap();
+            w.apply_command(Command::Build {
+                x: 12,
+                y: 6,
+                w: 6,
+                h: 2,
+                floors: 1,
+                kind: TileKind::Water,
+            })
+            .unwrap();
+            w.apply_command(Command::Build {
+                x: 18,
+                y: 0,
+                w: 8,
+                h: 8,
+                floors: 2,
+                kind: TileKind::ZoneR,
+            })
+            .unwrap();
+            if with_garbage {
+                // Place GarbageFacility away from ZoneR but powered via PowerPlant
+                w.apply_command(Command::Build {
+                    x: 0,
+                    y: 12,
+                    w: 8,
+                    h: 8,
+                    floors: 1,
+                    kind: TileKind::GarbageFacility,
+                })
+                .unwrap();
+            }
+            w.step(10);
+            w
+        };
+
+        let no_garb = build_base(false);
+        let with_garb = build_base(true);
+        assert_eq!(no_garb.garbage_coverage, 0);
+        assert_eq!(with_garb.garbage_coverage, 100);
+        assert!(
+            with_garb.happiness > no_garb.happiness,
+            "expected garbage facility happiness ({}) > no garbage ({})",
+            with_garb.happiness,
+            no_garb.happiness
+        );
+    }
+
+    #[test]
+    fn save_load_v3_determinism_damage_and_services() {
+        let mut orig = World::new(64, 32, 504);
+        orig.funds = 2_000_000;
+        orig.apply_command(Command::Build {
+            x: 0,
+            y: 0,
+            w: 12,
+            h: 12,
+            floors: 1,
+            kind: TileKind::PowerPlant,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 12,
+            y: 0,
+            w: 6,
+            h: 6,
+            floors: 1,
+            kind: TileKind::WaterPump,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 12,
+            y: 6,
+            w: 6,
+            h: 2,
+            floors: 1,
+            kind: TileKind::Water,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 18,
+            y: 0,
+            w: 8,
+            h: 8,
+            floors: 2,
+            kind: TileKind::ZoneR,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 26,
+            y: 0,
+            w: 8,
+            h: 8,
+            floors: 1,
+            kind: TileKind::Hospital,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 0,
+            y: 12,
+            w: 6,
+            h: 6,
+            floors: 1,
+            kind: TileKind::GarbageFacility,
+        })
+        .unwrap();
+        orig.buildings[3].damage = 30;
+        orig.step(10);
+
+        let saved = orig.to_json().unwrap();
+        assert!(saved.contains("\"version\":3"));
+        let mut reloaded = World::from_json(&saved).unwrap();
+
+        orig.step(20);
+        reloaded.step(20);
+
+        assert_eq!(orig.health_coverage, reloaded.health_coverage);
+        assert_eq!(orig.garbage_coverage, reloaded.garbage_coverage);
+        assert_eq!(orig.buildings, reloaded.buildings);
+        assert_eq!(orig.to_json().unwrap(), reloaded.to_json().unwrap());
     }
 }

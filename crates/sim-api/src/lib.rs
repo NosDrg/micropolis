@@ -24,6 +24,7 @@ pub struct BuildingView {
     pub watered: bool,
     pub water_storage: u8,
     pub hydro_output: u32,
+    pub damage: u8,
 }
 
 impl From<&Building> for BuildingView {
@@ -40,6 +41,7 @@ impl From<&Building> for BuildingView {
             watered: b.watered,
             water_storage: b.water_storage,
             hydro_output: b.hydro_output,
+            damage: b.damage,
         }
     }
 }
@@ -104,6 +106,8 @@ pub struct CitySummary {
     pub unemployed: u32,
     pub unemployment_rate: u8,
     pub housing_affordability: u8,
+    pub health_coverage: u8,
+    pub garbage_coverage: u8,
     pub r_demand: i16,
     pub c_demand: i16,
     pub i_demand: i16,
@@ -131,6 +135,7 @@ pub struct BuildingDiagnostics {
     pub status: String,
     pub powered: bool,
     pub watered: bool,
+    pub damage: u8,
     pub local_pollution: u8,
     pub local_land_value: u8,
     pub local_affordability: Option<u8>,
@@ -180,6 +185,8 @@ pub struct WorldSnapshot {
     pub unemployed: u32,
     pub unemployment_rate: u8,
     pub housing_affordability: u8,
+    pub health_coverage: u8,
+    pub garbage_coverage: u8,
     pub r_demand: i16,
     pub c_demand: i16,
     pub i_demand: i16,
@@ -366,6 +373,8 @@ impl Session {
             unemployed: self.world.unemployed,
             unemployment_rate: self.world.unemployment_rate,
             housing_affordability: self.world.housing_affordability,
+            health_coverage: self.world.health_coverage,
+            garbage_coverage: self.world.garbage_coverage,
             r_demand: self.world.r_demand,
             c_demand: self.world.c_demand,
             i_demand: self.world.i_demand,
@@ -447,6 +456,8 @@ impl Session {
             unemployed: self.world.unemployed,
             unemployment_rate: self.world.unemployment_rate,
             housing_affordability: self.world.housing_affordability,
+            health_coverage: self.world.health_coverage,
+            garbage_coverage: self.world.garbage_coverage,
             r_demand: self.world.r_demand,
             c_demand: self.world.c_demand,
             i_demand: self.world.i_demand,
@@ -530,6 +541,8 @@ impl Session {
                 | TileKind::ZoneI
                 | TileKind::School
                 | TileKind::FireStation
+                | TileKind::Hospital
+                | TileKind::GarbageFacility
                 | TileKind::WaterPump
                 | TileKind::WaterTower
         );
@@ -540,12 +553,17 @@ impl Session {
                 | TileKind::ZoneI
                 | TileKind::School
                 | TileKind::FireStation
+                | TileKind::Hospital
                 | TileKind::FireHydrant
         );
 
         let mut causes = Vec::new();
         let mut suggestions = Vec::new();
 
+        if b.damage > 0 {
+            causes.push(format!("Building damaged ({}%)", b.damage));
+            suggestions.push("Repair building".to_string());
+        }
         if needs_power && !b.powered {
             causes.push("No power supply".to_string());
             suggestions.push("Build PowerPlant or connect PowerLine/conductive zones".to_string());
@@ -586,6 +604,22 @@ impl Session {
             ));
             suggestions.push("Build more powered & watered ZoneC/ZoneI for jobs".to_string());
         }
+        if b.kind == TileKind::ZoneR
+            && !sim_core::systems::is_zone_r_covered_by_hospital(&self.world, b)
+        {
+            causes.push("No Hospital health coverage".to_string());
+            suggestions.push("Build a powered & watered Hospital nearby".to_string());
+        }
+        if b.kind == TileKind::ZoneR
+            && self.world.residents > 0
+            && self.world.garbage_coverage < 80
+        {
+            causes.push(format!(
+                "Low city garbage coverage ({}%)",
+                self.world.garbage_coverage
+            ));
+            suggestions.push("Build a powered GarbageFacility away from ZoneR".to_string());
+        }
 
         let missing_util = (needs_power && !b.powered) || (needs_water && !b.watered);
         let status = if missing_util || causes.len() >= 2 {
@@ -603,6 +637,7 @@ impl Session {
             status,
             powered: b.powered,
             watered: b.watered,
+            damage: b.damage,
             local_pollution,
             local_land_value,
             local_affordability,
@@ -813,10 +848,18 @@ mod tests {
         assert!(!diag_bad.suggestions.is_empty());
         assert!(s_bad.building_diagnostics(9999).is_none());
 
-        // 2) Powered & watered ZoneR with matching jobs -> Thriving
-        let mut s_ok = Session::new(40, 16, 502);
-        s_ok.world.funds = 50_000;
+        // 2) Powered & watered ZoneR with Hospital, GarbageFacility, and matching jobs -> Thriving
+        let mut s_ok = Session::new(48, 24, 502);
+        s_ok.world.funds = 200_000;
         s_ok.apply_json_command(SCRIPT).unwrap();
+        s_ok.apply_json_command(
+            r#"[
+                {"Build": {"x": 36, "y": 0, "w": 8, "h": 8, "floors": 1, "kind": "Hospital"}},
+                {"Build": {"x": 0, "y": 12, "w": 6, "h": 6, "floors": 1, "kind": "GarbageFacility"}},
+                {"Step": {"ticks": 10}}
+            ]"#,
+        )
+        .unwrap();
         let zone_r_id = s_ok
             .world
             .buildings
@@ -827,6 +870,7 @@ mod tests {
         let diag_ok = s_ok.building_diagnostics(zone_r_id).unwrap();
         assert!(diag_ok.powered);
         assert!(diag_ok.watered);
+        assert_eq!(diag_ok.damage, 0);
         assert_eq!(diag_ok.status, "Thriving");
         assert!(diag_ok.causes.is_empty());
     }

@@ -15,6 +15,8 @@ pub struct Building {
     pub watered: bool,
     pub water_storage: u8,
     pub hydro_output: u32,
+    #[serde(default)]
+    pub damage: u8,
 }
 
 impl Building {
@@ -27,12 +29,22 @@ impl Building {
     pub fn min_water_pressure(&self) -> u8 {
         10u8.saturating_add(self.floors.saturating_mul(2))
     }
+
+    #[inline]
+    pub fn effective_ratio(&self) -> u32 {
+        100u32.saturating_sub((self.damage as u32).min(100))
+    }
+
+    #[inline]
+    pub fn scale_by_health(&self, value: u32) -> u32 {
+        (value.saturating_mul(self.effective_ratio())) / 100
+    }
 }
 
 pub fn max_floors(kind: TileKind) -> u8 {
     match kind {
         TileKind::ZoneR | TileKind::ZoneC | TileKind::ZoneI => 30,
-        TileKind::School | TileKind::FireStation => 4,
+        TileKind::School | TileKind::FireStation | TileKind::Hospital => 4,
         _ => 1,
     }
 }
@@ -45,11 +57,17 @@ pub fn unit_cost(kind: TileKind) -> i64 {
         TileKind::Avenue => 4,
         TileKind::WaterTower | TileKind::ZoneR | TileKind::ZoneC | TileKind::ZoneI => 5,
         TileKind::Highway => 6,
+        TileKind::GarbageFacility => 7,
         TileKind::WaterPump | TileKind::School | TileKind::FireStation => 8,
-        TileKind::Bridge | TileKind::PowerPlant => 10,
+        TileKind::Bridge | TileKind::PowerPlant | TileKind::Hospital => 10,
         TileKind::HydroDam => 12,
         TileKind::FireHydrant => 15,
     }
+}
+
+pub fn repair_cost(b: &Building) -> i64 {
+    let base = build_cost(b.kind, b.w, b.h, b.floors);
+    ((base * (b.damage as i64)) / 100).max(10)
 }
 
 pub fn high_rise_surcharge(w: u16, h: u16, floors: u8) -> i64 {
@@ -151,10 +169,17 @@ pub fn validate_footprint(kind: TileKind, w: u16, h: u16, floors: u8) -> Result<
                 ));
             }
         }
-        TileKind::School | TileKind::FireStation => {
+        TileKind::School | TileKind::FireStation | TileKind::Hospital => {
             if !(8..=20).contains(&w) || !(8..=20).contains(&h) || !(1..=4).contains(&floors) {
                 return Err(format!(
                     "{kind:?} must be 8..=20 x 8..=20 with 1..=4 floors, got {w}x{h} f={floors}"
+                ));
+            }
+        }
+        TileKind::GarbageFacility => {
+            if !(6..=16).contains(&w) || !(6..=16).contains(&h) || floors != 1 {
+                return Err(format!(
+                    "GarbageFacility must be 6..=16 x 6..=16 with 1 floor, got {w}x{h} f={floors}"
                 ));
             }
         }

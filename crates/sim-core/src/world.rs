@@ -124,6 +124,10 @@ pub(crate) struct ScratchBuffers {
     pub traffic_dirty_seen: Vec<u32>,
 }
 
+fn default_garbage_coverage() -> u8 {
+    100
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct World {
     pub width: usize,
@@ -163,6 +167,10 @@ pub struct World {
     pub unemployment_rate: u8,
     #[serde(default)]
     pub housing_affordability: u8,
+    #[serde(default)]
+    pub health_coverage: u8,
+    #[serde(default = "default_garbage_coverage")]
+    pub garbage_coverage: u8,
     pub r_demand: i16,
     pub c_demand: i16,
     pub i_demand: i16,
@@ -207,6 +215,8 @@ impl World {
             unemployed: 0,
             unemployment_rate: 0,
             housing_affordability: 76,
+            health_coverage: 0,
+            garbage_coverage: 100,
             r_demand: 50,
             c_demand: 50,
             i_demand: 50,

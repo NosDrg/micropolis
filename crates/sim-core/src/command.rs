@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::building::{
-    build_cost, max_floors, upgrade_floors_cost, validate_footprint, Building,
+    build_cost, max_floors, repair_cost, upgrade_floors_cost, validate_footprint, Building,
 };
 use crate::tile::{Tile, TileKind};
 use crate::world::{World, MAX_DEBT};
@@ -19,6 +19,9 @@ pub enum Command {
     UpgradeFloors {
         building_id: u32,
         target_floors: u8,
+    },
+    Repair {
+        building_id: u32,
     },
     Bulldoze {
         x: usize,
@@ -136,6 +139,7 @@ impl World {
                     watered: false,
                     water_storage: 0,
                     hydro_output: 0,
+                    damage: 0,
                 });
 
                 for dy in 0..h_usize {
@@ -183,6 +187,37 @@ impl World {
                 self.buildings[idx].floors = target_floors;
                 self.power_version = self.power_version.wrapping_add(1);
                 self.water_version = self.water_version.wrapping_add(1);
+                Ok(())
+            }
+            Command::Repair { building_id } => {
+                let idx = self
+                    .buildings
+                    .iter()
+                    .position(|b| b.id == building_id)
+                    .ok_or_else(|| format!("building not found: {building_id}"))?;
+                let b = &self.buildings[idx];
+                if b.damage == 0 {
+                    return Err(format!("building {building_id} is not damaged"));
+                }
+                let cost = repair_cost(b);
+                let kind = b.kind;
+                self.funds -= cost;
+                self.buildings[idx].damage = 0;
+                if matches!(
+                    kind,
+                    TileKind::PowerPlant
+                        | TileKind::HydroDam
+                        | TileKind::WaterPump
+                        | TileKind::WaterTower
+                        | TileKind::School
+                        | TileKind::FireStation
+                        | TileKind::Hospital
+                        | TileKind::GarbageFacility
+                        | TileKind::FireHydrant
+                ) {
+                    self.power_version = self.power_version.wrapping_add(1);
+                    self.water_version = self.water_version.wrapping_add(1);
+                }
                 Ok(())
             }
             Command::Bulldoze { x, y } => {
