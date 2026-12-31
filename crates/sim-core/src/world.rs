@@ -1,0 +1,173 @@
+use std::collections::VecDeque;
+
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
+use serde::{Deserialize, Serialize};
+
+use crate::tile::Tile;
+use crate::traffic::Commuter;
+use crate::weather::Season;
+
+pub const MAX_DEBT: i64 = 10_000;
+
+#[derive(Default)]
+pub(crate) struct ScratchBuffers {
+    pub next_depth: Vec<u16>,
+    pub next_fire: Vec<u8>,
+    pub fire_stations: Vec<(usize, usize)>,
+    pub comp_visited: Vec<bool>,
+    pub best_voltage: Vec<u8>,
+    pub source_plant: Vec<Option<usize>>,
+    pub comp_tiles: Vec<usize>,
+    pub plants: Vec<usize>,
+    pub queue: VecDeque<usize>,
+    pub finalized: Vec<bool>,
+    pub active_pumps: Vec<usize>,
+    pub min_water_dist: Vec<u8>,
+    pub park_bonus: Vec<i32>,
+    pub school_bonus: Vec<i32>,
+    pub astar_stamp: u32,
+    pub astar_seen: Vec<u32>,
+    pub astar_g: Vec<u32>,
+    pub astar_came_from: Vec<Option<(usize, usize)>>,
+    pub astar_is_goal: Vec<u32>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct World {
+    pub width: usize,
+    pub height: usize,
+    pub tiles: Vec<Tile>,
+    pub tick: u64,
+    pub funds: i64,
+    pub rng: ChaCha8Rng,
+    pub commuters: Vec<Commuter>,
+    pub rain_intensity: u8,
+    pub wind: (i8, i8),
+    pub dynamic_weather: bool,
+    pub season: Season,
+    pub temperature: i8,
+    pub tax_rate: u8,
+    pub debt: i64,
+    pub happiness: u8,
+    #[serde(skip)]
+    pub(crate) scratch: ScratchBuffers,
+}
+
+impl World {
+    pub fn new(w: usize, h: usize, seed: u64) -> Self {
+        Self {
+            width: w,
+            height: h,
+            tiles: vec![Tile::default(); w * h],
+            tick: 0,
+            funds: 0,
+            rng: ChaCha8Rng::seed_from_u64(seed),
+            commuters: Vec::new(),
+            rain_intensity: 0,
+            wind: (0, 0),
+            dynamic_weather: false,
+            season: Season::Spring,
+            temperature: 22,
+            tax_rate: 7,
+            debt: 0,
+            happiness: 70,
+            scratch: ScratchBuffers::default(),
+        }
+    }
+
+    pub fn with_terrain(w: usize, h: usize, seed: u64) -> Self {
+        let mut world = Self::new(w, h, seed);
+        world.generate_terrain();
+        world
+    }
+
+    pub fn generate_terrain(&mut self) {
+        crate::terrain::generate_terrain(self);
+    }
+
+    #[inline]
+    pub fn index(&self, x: usize, y: usize) -> Option<usize> {
+        (x < self.width && y < self.height).then(|| y * self.width + x)
+    }
+
+    pub fn get_tile(&self, x: usize, y: usize) -> Option<&Tile> {
+        self.index(x, y).map(|i| &self.tiles[i])
+    }
+
+    pub fn set_tile(&mut self, x: usize, y: usize, tile: Tile) -> Result<(), String> {
+        let i = self
+            .index(x, y)
+            .ok_or_else(|| format!("out of bounds: ({x}, {y})"))?;
+        self.tiles[i] = tile;
+        Ok(())
+    }
+
+    pub fn set_elevation(&mut self, x: usize, y: usize, elev: u8) -> Result<(), String> {
+        let i = self
+            .index(x, y)
+            .ok_or_else(|| format!("out of bounds: ({x}, {y})"))?;
+        self.tiles[i].elevation = elev;
+        Ok(())
+    }
+
+    pub fn set_wind(&mut self, dx: i8, dy: i8) {
+        self.wind = (dx.clamp(-1, 1), dy.clamp(-1, 1));
+    }
+
+    pub fn set_dynamic_weather(&mut self, enabled: bool) {
+        self.dynamic_weather = enabled;
+    }
+
+    pub fn set_temperature(&mut self, temp: i8) {
+        self.temperature = temp;
+    }
+
+    pub fn ignite(&mut self, x: usize, y: usize, intensity: u8) -> Result<(), String> {
+        let i = self
+            .index(x, y)
+            .ok_or_else(|| format!("out of bounds: ({x}, {y})"))?;
+        if crate::fire::is_flammable(self.tiles[i].kind) {
+            self.tiles[i].fire_intensity = intensity.min(100);
+        }
+        Ok(())
+    }
+
+    pub fn step(&mut self, ticks: u32) {
+        for _ in 0..ticks {
+            self.tick += 1;
+            let _ = self.rng.gen::<u64>();
+            crate::weather::update_weather(self);
+            crate::hydrology::update_hydrology(self);
+            crate::systems::update_power(self);
+            crate::systems::update_water(self);
+            crate::fire::update_fire(self);
+            crate::traffic::update_traffic(self);
+            crate::systems::update_environment(self);
+            crate::systems::update_zones_and_economy(self);
+        }
+    }
+
+    pub fn to_json(&self) -> Result<String, String> {
+        serde_json::to_string(self).map_err(|e| e.to_string())
+    }
+
+    pub fn from_json(json: &str) -> Result<Self, String> {
+        let world: Self = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        if world.tiles.len() != world.width.saturating_mul(world.height) {
+            return Err(format!(
+                "tiles length {} does not match {}x{}",
+                world.tiles.len(),
+                world.width,
+                world.height
+            ));
+        }
+        if world.tax_rate > 20 {
+            return Err(format!("invalid tax_rate: {}", world.tax_rate));
+        }
+        if world.wind.0.abs() > 1 || world.wind.1.abs() > 1 {
+            return Err(format!("invalid wind: {:?}", world.wind));
+        }
+        Ok(world)
+    }
+}

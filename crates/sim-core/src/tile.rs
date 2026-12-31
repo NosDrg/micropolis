@@ -1,0 +1,38 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TileKind {
+    #[default]
+    Empty,
+    Water,
+    Road,
+    PowerLine,
+    PowerPlant,
+    WaterPump,
+    ZoneR,
+    ZoneC,
+    ZoneI,
+    Park,
+    FireStation,
+    School,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Tile {
+    pub kind: TileKind,
+    pub elevation: u8,
+    pub density: u8,
+    pub powered: bool,
+    pub watered: bool,
+    pub pollution: u8,
+    pub land_value: u8,
+    pub traffic: u8,
+    pub water_depth: u16,
+    pub voltage: u8,
+    pub water_pressure: u8,
+    pub fire_intensity: u8,
+}
+
+pub fn is_service_active(tile: &Tile) -> bool {
+    tile.powered && tile.watered && tile.water_depth < 15 && tile.fire_intensity < 50
+}

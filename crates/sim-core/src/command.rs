@@ -1,0 +1,74 @@
+use serde::{Deserialize, Serialize};
+
+use crate::tile::{Tile, TileKind};
+use crate::world::{World, MAX_DEBT};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Command {
+    Build { x: usize, y: usize, kind: TileKind },
+    Bulldoze { x: usize, y: usize },
+    Step { ticks: u32 },
+    SetTaxRate { rate: u8 },
+    IssueBond { amount: i64 },
+    RepayBond { amount: i64 },
+}
+
+impl World {
+    pub fn apply_command(&mut self, cmd: Command) -> Result<(), String> {
+        match cmd {
+            Command::Build { x, y, kind } => {
+                let mut tile = *self
+                    .get_tile(x, y)
+                    .ok_or_else(|| format!("out of bounds: ({x}, {y})"))?;
+                tile.kind = kind;
+                self.set_tile(x, y, tile)
+            }
+            Command::Bulldoze { x, y } => {
+                let mut tile = *self
+                    .get_tile(x, y)
+                    .ok_or_else(|| format!("out of bounds: ({x}, {y})"))?;
+                tile = Tile {
+                    elevation: tile.elevation,
+                    ..Tile::default()
+                };
+                self.set_tile(x, y, tile)
+            }
+            Command::Step { ticks } => {
+                self.step(ticks);
+                Ok(())
+            }
+            Command::SetTaxRate { rate } => {
+                if rate > 20 {
+                    return Err(format!("tax rate out of range (0..=20): {rate}"));
+                }
+                self.tax_rate = rate;
+                Ok(())
+            }
+            Command::IssueBond { amount } => {
+                if amount <= 0 {
+                    return Err(format!("bond amount must be positive: {amount}"));
+                }
+                if self.debt.saturating_add(amount) > MAX_DEBT {
+                    return Err(format!("exceeds MAX_DEBT ({MAX_DEBT})"));
+                }
+                self.debt += amount;
+                self.funds += amount;
+                Ok(())
+            }
+            Command::RepayBond { amount } => {
+                if amount <= 0 {
+                    return Err(format!("repay amount must be positive: {amount}"));
+                }
+                if amount > self.debt {
+                    return Err(format!("repay amount exceeds debt ({})", self.debt));
+                }
+                if self.funds < amount {
+                    return Err(format!("insufficient funds ({})", self.funds));
+                }
+                self.debt -= amount;
+                self.funds -= amount;
+                Ok(())
+            }
+        }
+    }
+}

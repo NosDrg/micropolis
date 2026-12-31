@@ -1,0 +1,358 @@
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::tile::TileKind;
+use crate::world::World;
+
+pub const TRAFFIC_INTERVAL: u64 = 5;
+pub const CONGESTION_THRESHOLD: u8 = 10;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Commuter {
+    pub home: (usize, usize),
+    pub work: (usize, usize),
+    pub path: Vec<(usize, usize)>,
+    pub delay: u8,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+struct Node {
+    f: u32,
+    g: u32,
+    x: usize,
+    y: usize,
+}
+
+impl Ord for Node {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .f
+            .cmp(&self.f)
+            .then_with(|| other.g.cmp(&self.g))
+            .then_with(|| other.y.cmp(&self.y))
+            .then_with(|| other.x.cmp(&self.x))
+    }
+}
+
+impl PartialOrd for Node {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn is_passable_road(tile: &crate::tile::Tile) -> bool {
+    tile.kind == TileKind::Road && tile.water_depth < crate::hydrology::ROAD_IMPASSABLE_THRESHOLD
+}
+
+fn road_step_cost(tile: &crate::tile::Tile) -> u32 {
+    let flood_penalty = if tile.water_depth >= crate::hydrology::ROAD_SLOW_THRESHOLD {
+        crate::hydrology::ROAD_FLOOD_PENALTY
+    } else {
+        0
+    };
+    1 + tile.traffic as u32 + flood_penalty
+}
+
+fn road_neighbors(world: &World, x: usize, y: usize) -> Vec<(usize, usize)> {
+    let (w, h) = (world.width, world.height);
+    [
+        (x.wrapping_sub(1), y),
+        (x + 1, y),
+        (x, y.wrapping_sub(1)),
+        (x, y + 1),
+    ]
+    .into_iter()
+    .filter(|&(nx, ny)| nx < w && ny < h && is_passable_road(&world.tiles[ny * w + nx]))
+    .collect()
+}
+
+fn manhattan(a: (usize, usize), b: (usize, usize)) -> u32 {
+    (a.0.abs_diff(b.0) + a.1.abs_diff(b.1)) as u32
+}
+
+pub fn find_road_path(
+    world: &World,
+    start: (usize, usize),
+    goal: (usize, usize),
+) -> Option<Vec<(usize, usize)>> {
+    let (w, h) = (world.width, world.height);
+    let mut starts = road_neighbors(world, start.0, start.1);
+    if world
+        .get_tile(start.0, start.1)
+        .is_some_and(is_passable_road)
+    {
+        starts.push(start);
+    }
+    let mut goals = road_neighbors(world, goal.0, goal.1);
+    if world.get_tile(goal.0, goal.1).is_some_and(is_passable_road) {
+        goals.push(goal);
+    }
+    if starts.is_empty() || goals.is_empty() {
+        return None;
+    }
+
+    let mut is_goal = vec![false; w * h];
+    for &(gx, gy) in &goals {
+        is_goal[gy * w + gx] = true;
+    }
+
+    let heuristic = |x: usize, y: usize| -> u32 {
+        goals
+            .iter()
+            .map(|&g| manhattan((x, y), g))
+            .min()
+            .unwrap_or(0)
+    };
+
+    let mut g_score = vec![u32::MAX; w * h];
+    let mut came_from: Vec<Option<(usize, usize)>> = vec![None; w * h];
+    let mut open = BinaryHeap::new();
+
+    for &(sx, sy) in &starts {
+        let idx = sy * w + sx;
+        let cost = road_step_cost(&world.tiles[idx]);
+        if cost < g_score[idx] {
+            g_score[idx] = cost;
+            open.push(Node {
+                f: cost + heuristic(sx, sy),
+                g: cost,
+                x: sx,
+                y: sy,
+            });
+        }
+    }
+
+    while let Some(Node { g, x, y, .. }) = open.pop() {
+        let idx = y * w + x;
+        if g > g_score[idx] {
+            continue;
+        }
+        if is_goal[idx] {
+            let mut path = vec![(x, y)];
+            let mut cur = idx;
+            while let Some((px, py)) = came_from[cur] {
+                path.push((px, py));
+                cur = py * w + px;
+            }
+            path.reverse();
+            return Some(path);
+        }
+
+        for (nx, ny) in road_neighbors(world, x, y) {
+            let ni = ny * w + nx;
+            let step_cost = road_step_cost(&world.tiles[ni]);
+            let ng = g.saturating_add(step_cost);
+            if ng < g_score[ni] {
+                g_score[ni] = ng;
+                came_from[ni] = Some((x, y));
+                open.push(Node {
+                    f: ng.saturating_add(heuristic(nx, ny)),
+                    g: ng,
+                    x: nx,
+                    y: ny,
+                });
+            }
+        }
+    }
+
+    None
+}
+
+fn find_road_path_stamped(
+    world: &mut World,
+    start: (usize, usize),
+    goal: (usize, usize),
+) -> Option<Vec<(usize, usize)>> {
+    let (w, h) = (world.width, world.height);
+    let n = w * h;
+    let mut starts = road_neighbors(world, start.0, start.1);
+    if world
+        .get_tile(start.0, start.1)
+        .is_some_and(is_passable_road)
+    {
+        starts.push(start);
+    }
+    let mut goals = road_neighbors(world, goal.0, goal.1);
+    if world.get_tile(goal.0, goal.1).is_some_and(is_passable_road) {
+        goals.push(goal);
+    }
+    if starts.is_empty() || goals.is_empty() {
+        return None;
+    }
+
+    world.scratch.astar_stamp = world.scratch.astar_stamp.wrapping_add(1);
+    if world.scratch.astar_stamp == 0 {
+        world.scratch.astar_seen.fill(0);
+        world.scratch.astar_is_goal.fill(0);
+        world.scratch.astar_stamp = 1;
+    }
+    let stamp = world.scratch.astar_stamp;
+
+    if world.scratch.astar_seen.len() < n {
+        world.scratch.astar_seen.resize(n, 0);
+        world.scratch.astar_g.resize(n, u32::MAX);
+        world.scratch.astar_came_from.resize(n, None);
+        world.scratch.astar_is_goal.resize(n, 0);
+    }
+
+    for &(gx, gy) in &goals {
+        world.scratch.astar_is_goal[gy * w + gx] = stamp;
+    }
+
+    let heuristic = |x: usize, y: usize| -> u32 {
+        goals
+            .iter()
+            .map(|&g| manhattan((x, y), g))
+            .min()
+            .unwrap_or(0)
+    };
+
+    let mut open = BinaryHeap::new();
+    for &(sx, sy) in &starts {
+        let idx = sy * w + sx;
+        let cost = road_step_cost(&world.tiles[idx]);
+        let prev_g = if world.scratch.astar_seen[idx] == stamp {
+            world.scratch.astar_g[idx]
+        } else {
+            u32::MAX
+        };
+        if cost < prev_g {
+            world.scratch.astar_seen[idx] = stamp;
+            world.scratch.astar_g[idx] = cost;
+            world.scratch.astar_came_from[idx] = None;
+            open.push(Node {
+                f: cost + heuristic(sx, sy),
+                g: cost,
+                x: sx,
+                y: sy,
+            });
+        }
+    }
+
+    while let Some(Node { g, x, y, .. }) = open.pop() {
+        let idx = y * w + x;
+        if world.scratch.astar_seen[idx] == stamp && g > world.scratch.astar_g[idx] {
+            continue;
+        }
+        if world.scratch.astar_is_goal[idx] == stamp {
+            let mut path = vec![(x, y)];
+            let mut cur = idx;
+            while let Some((px, py)) = world.scratch.astar_came_from[cur] {
+                path.push((px, py));
+                cur = py * w + px;
+            }
+            path.reverse();
+            return Some(path);
+        }
+
+        for (nx, ny) in [
+            (x.wrapping_sub(1), y),
+            (x + 1, y),
+            (x, y.wrapping_sub(1)),
+            (x, y + 1),
+        ] {
+            if nx >= w || ny >= h {
+                continue;
+            }
+            let ni = ny * w + nx;
+            if !is_passable_road(&world.tiles[ni]) {
+                continue;
+            }
+            let step_cost = road_step_cost(&world.tiles[ni]);
+            let ng = g.saturating_add(step_cost);
+            let prev_g = if world.scratch.astar_seen[ni] == stamp {
+                world.scratch.astar_g[ni]
+            } else {
+                u32::MAX
+            };
+            if ng < prev_g {
+                world.scratch.astar_seen[ni] = stamp;
+                world.scratch.astar_g[ni] = ng;
+                world.scratch.astar_came_from[ni] = Some((x, y));
+                open.push(Node {
+                    f: ng.saturating_add(heuristic(nx, ny)),
+                    g: ng,
+                    x: nx,
+                    y: ny,
+                });
+            }
+        }
+    }
+
+    None
+}
+
+pub fn update_traffic(world: &mut World) {
+    if world.tick == 0 || world.tick % TRAFFIC_INTERVAL != 0 {
+        return;
+    }
+
+    let (w, h) = (world.width, world.height);
+    for tile in &mut world.tiles {
+        tile.traffic = 0;
+    }
+    world.commuters.clear();
+
+    let homes: Vec<(usize, usize, u8)> = (0..h)
+        .flat_map(|y| (0..w).map(move |x| (x, y)))
+        .filter_map(|(x, y)| {
+            let t = world.tiles[y * w + x];
+            (t.kind == TileKind::ZoneR && t.density > 0).then_some((x, y, t.density))
+        })
+        .collect();
+
+    let workplaces: Vec<(usize, usize)> = (0..h)
+        .flat_map(|y| (0..w).map(move |x| (x, y)))
+        .filter(|&(x, y)| {
+            matches!(
+                world.tiles[y * w + x].kind,
+                TileKind::ZoneC | TileKind::ZoneI
+            )
+        })
+        .collect();
+
+    if homes.is_empty() || workplaces.is_empty() {
+        return;
+    }
+
+    for (hx, hy, density) in homes {
+        let mut candidates = workplaces.clone();
+        candidates.sort_by_key(|&(wx, wy)| (manhattan((hx, hy), (wx, wy)), wy, wx));
+
+        let mut found = None;
+        for work in candidates {
+            if let Some(p) = find_road_path_stamped(world, (hx, hy), work) {
+                found = Some((work, p));
+                break;
+            }
+        }
+        let Some((work, path)) = found else {
+            continue;
+        };
+
+        for _ in 0..density {
+            for &(px, py) in &path {
+                let idx = py * w + px;
+                world.tiles[idx].traffic = world.tiles[idx].traffic.saturating_add(1);
+            }
+            world.commuters.push(Commuter {
+                home: (hx, hy),
+                work,
+                path: path.clone(),
+                delay: 0,
+            });
+        }
+    }
+
+    for commuter in &mut world.commuters {
+        let mut delay: u8 = 0;
+        for &(px, py) in &commuter.path {
+            if world.tiles[py * w + px].traffic > CONGESTION_THRESHOLD {
+                delay = delay.saturating_add(1);
+            }
+        }
+        commuter.delay = delay;
+    }
+}
