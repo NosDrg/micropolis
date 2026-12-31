@@ -113,29 +113,44 @@ fn is_building_unflooded_and_unburned(world: &World, b: &Building, flood_thresh:
     (depth_sum / b.area().max(1)) < (flood_thresh as u32)
 }
 
-#[derive(Copy, Clone, Eq, PartialEq)]
-struct VoltageNode {
-    voltage: u8,
-    tile_idx: usize,
-    plant_slot: usize,
-}
-
-impl Ord for VoltageNode {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.voltage
-            .cmp(&other.voltage)
-            .then_with(|| other.tile_idx.cmp(&self.tile_idx))
-            .then_with(|| other.plant_slot.cmp(&self.plant_slot))
-    }
-}
-
-impl PartialOrd for VoltageNode {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
 pub fn update_power(world: &mut World) {
+    let hvac_active = world.temperature >= 32 || world.temperature <= 5;
+    let mut plant_active = vec![false; world.buildings.len()];
+    let mut active_sources: Vec<usize> = Vec::new();
+    let mut hydro_total: u32 = 0;
+    let mut active_plants_hash: u64 = 0xcbf29ce484222325;
+    let mut total_demand: u64 = 0;
+
+    for (i, b) in world.buildings.iter().enumerate() {
+        total_demand = total_demand.saturating_add(building_power_demand(b, world.temperature) as u64);
+        if b.kind == TileKind::PowerPlant {
+            if is_building_unflooded_and_unburned(world, b, crate::hydrology::POWER_FLOOD_THRESHOLD)
+            {
+                plant_active[i] = true;
+                active_sources.push(i);
+                active_plants_hash = (active_plants_hash ^ (b.id as u64)).wrapping_mul(0x100000001b3);
+            }
+        } else if b.kind == TileKind::HydroDam {
+            if b.hydro_output > 0 && is_building_unflooded_and_unburned(world, b, u16::MAX) {
+                plant_active[i] = true;
+                active_sources.push(i);
+                hydro_total = hydro_total.saturating_add(b.hydro_output);
+                active_plants_hash = (active_plants_hash ^ ((b.id as u64) << 32 | b.hydro_output as u64))
+                    .wrapping_mul(0x100000001b3);
+            }
+        }
+    }
+
+    if world.scratch.cached_power_valid
+        && world.scratch.cached_power_version == world.power_version
+        && world.scratch.cached_hydro_total == hydro_total
+        && world.scratch.cached_active_plants_hash == active_plants_hash
+        && world.scratch.cached_hvac_active == hvac_active
+        && world.scratch.cached_total_demand == total_demand
+    {
+        return;
+    }
+
     if !world.scratch.power_dirty_initialized {
         for tile in &mut world.tiles {
             tile.powered = false;
@@ -168,6 +183,15 @@ pub fn update_power(world: &mut World) {
     }
     let stamp = world.scratch.power_stamp;
 
+    let mut dial_finalized = std::mem::take(&mut world.scratch.dial_finalized);
+    if dial_finalized.len() != n {
+        dial_finalized.resize(n, 0);
+    }
+    let mut power_buckets = std::mem::take(&mut world.scratch.power_buckets);
+    if power_buckets.len() != 101 {
+        power_buckets.resize_with(101, Vec::new);
+    }
+
     let mut best_voltage = std::mem::take(&mut world.scratch.best_voltage);
     if best_voltage.len() != n {
         best_voltage.resize(n, 0);
@@ -185,23 +209,6 @@ pub fn update_power(world: &mut World) {
     let mut id_to_bidx = vec![usize::MAX; max_id + 1];
     for (i, b) in world.buildings.iter().enumerate() {
         id_to_bidx[b.id as usize] = i;
-    }
-
-    let mut plant_active = vec![false; world.buildings.len()];
-    let mut active_sources: Vec<usize> = Vec::new();
-    for (i, b) in world.buildings.iter().enumerate() {
-        if b.kind == TileKind::PowerPlant {
-            if is_building_unflooded_and_unburned(world, b, crate::hydrology::POWER_FLOOD_THRESHOLD)
-            {
-                plant_active[i] = true;
-                active_sources.push(i);
-            }
-        } else if b.kind == TileKind::HydroDam {
-            if b.hydro_output > 0 && is_building_unflooded_and_unburned(world, b, u16::MAX) {
-                plant_active[i] = true;
-                active_sources.push(i);
-            }
-        }
     }
 
     for &src_bidx in &active_sources {
@@ -252,7 +259,16 @@ pub fn update_power(world: &mut World) {
                 source_plant[idx] = None;
             }
 
-            let mut open = BinaryHeap::new();
+            for b in power_buckets.iter_mut().skip(MIN_VOLTAGE as usize) {
+                b.clear();
+            }
+            world.scratch.dial_stamp = world.scratch.dial_stamp.wrapping_add(1);
+            if world.scratch.dial_stamp == 0 {
+                dial_finalized.fill(0);
+                world.scratch.dial_stamp = 1;
+            }
+            let d_stamp = world.scratch.dial_stamp;
+
             for (slot, &bidx) in plants.iter().enumerate() {
                 if !tripped[slot] {
                     let b = &world.buildings[bidx];
@@ -261,58 +277,55 @@ pub fn update_power(world: &mut World) {
                             let p_idx = (b.y + dy) * w + (b.x + dx);
                             best_voltage[p_idx] = 100;
                             source_plant[p_idx] = Some(slot);
-                            open.push(VoltageNode {
-                                voltage: 100,
-                                tile_idx: p_idx,
-                                plant_slot: slot,
-                            });
+                            power_buckets[100].push((p_idx, slot));
                         }
                     }
                 }
             }
 
-            while let Some(VoltageNode {
-                voltage,
-                tile_idx,
-                plant_slot,
-            }) = open.pop()
-            {
-                if voltage < best_voltage[tile_idx] || source_plant[tile_idx] != Some(plant_slot) {
-                    continue;
-                }
-                let cur_bid = world.tiles[tile_idx].building_id;
-                let (x, y) = (tile_idx % w, tile_idx / w);
-                for (nx, ny) in neighbors(w, h, x, y) {
-                    let ni = ny * w + nx;
-                    let nt = world.tiles[ni];
-                    if !is_power_conductive(nt.kind) {
+            for v in (MIN_VOLTAGE as usize..=100).rev() {
+                let mut cur = 0usize;
+                while cur < power_buckets[v].len() {
+                    let (tile_idx, plant_slot) = power_buckets[v][cur];
+                    cur += 1;
+                    if dial_finalized[tile_idx] == d_stamp
+                        || best_voltage[tile_idx] != v as u8
+                        || source_plant[tile_idx] != Some(plant_slot)
+                    {
                         continue;
                     }
-                    let drop = if cur_bid.is_some() && cur_bid == nt.building_id {
-                        0
-                    } else {
-                        match nt.kind {
-                            TileKind::PowerLine | TileKind::PowerPlant | TileKind::HydroDam => {
-                                DROP_LINE
-                            }
-                            _ => DROP_ZONE,
+                    dial_finalized[tile_idx] = d_stamp;
+
+                    let cur_bid = world.tiles[tile_idx].building_id;
+                    let (x, y) = (tile_idx % w, tile_idx / w);
+                    for (nx, ny) in neighbors(w, h, x, y) {
+                        let ni = ny * w + nx;
+                        let nt = world.tiles[ni];
+                        if !is_power_conductive(nt.kind) {
+                            continue;
                         }
-                    };
-                    let nv = voltage.saturating_sub(drop);
-                    if nv < MIN_VOLTAGE {
-                        continue;
-                    }
-                    let better = nv > best_voltage[ni]
-                        || (nv == best_voltage[ni]
-                            && source_plant[ni].is_none_or(|s| plant_slot < s));
-                    if better {
-                        best_voltage[ni] = nv;
-                        source_plant[ni] = Some(plant_slot);
-                        open.push(VoltageNode {
-                            voltage: nv,
-                            tile_idx: ni,
-                            plant_slot,
-                        });
+                        let drop = if cur_bid.is_some() && cur_bid == nt.building_id {
+                            0
+                        } else {
+                            match nt.kind {
+                                TileKind::PowerLine | TileKind::PowerPlant | TileKind::HydroDam => {
+                                    DROP_LINE
+                                }
+                                _ => DROP_ZONE,
+                            }
+                        };
+                        let nv = (v as u8).saturating_sub(drop);
+                        if nv < MIN_VOLTAGE {
+                            continue;
+                        }
+                        let better = nv > best_voltage[ni]
+                            || (nv == best_voltage[ni]
+                                && source_plant[ni].is_none_or(|s| plant_slot < s));
+                        if better {
+                            best_voltage[ni] = nv;
+                            source_plant[ni] = Some(plant_slot);
+                            power_buckets[nv as usize].push((ni, plant_slot));
+                        }
                     }
                 }
             }
@@ -420,11 +433,19 @@ pub fn update_power(world: &mut World) {
     }
 
     world.scratch.power_seen = power_seen;
+    world.scratch.dial_finalized = dial_finalized;
+    world.scratch.power_buckets = power_buckets;
     world.scratch.best_voltage = best_voltage;
     world.scratch.source_plant = source_plant;
     world.scratch.comp_tiles = comp_tiles;
     world.scratch.queue = queue;
     world.scratch.dirty_power_tiles = dirty_power_tiles;
+    world.scratch.cached_power_valid = true;
+    world.scratch.cached_power_version = world.power_version;
+    world.scratch.cached_hydro_total = hydro_total;
+    world.scratch.cached_active_plants_hash = active_plants_hash;
+    world.scratch.cached_hvac_active = hvac_active;
+    world.scratch.cached_total_demand = total_demand;
 }
 
 #[derive(Copy, Clone, Eq, PartialEq)]

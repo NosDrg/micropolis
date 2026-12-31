@@ -151,6 +151,7 @@ impl World {
                 if affects_road_topology(kind) {
                     self.road_version = self.road_version.wrapping_add(1);
                 }
+                self.power_version = self.power_version.wrapping_add(1);
                 Ok(())
             }
             Command::UpgradeFloors {
@@ -179,6 +180,7 @@ impl World {
                 let cost = upgrade_floors_cost(b.kind, b.w, b.h, b.floors, target_floors);
                 self.funds -= cost;
                 self.buildings[idx].floors = target_floors;
+                self.power_version = self.power_version.wrapping_add(1);
                 Ok(())
             }
             Command::Bulldoze { x, y } => {
@@ -211,6 +213,7 @@ impl World {
                         if affects_road_topology(b.kind) {
                             self.road_version = self.road_version.wrapping_add(1);
                         }
+                        self.power_version = self.power_version.wrapping_add(1);
                         return Ok(());
                     }
                 }

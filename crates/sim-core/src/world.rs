@@ -87,6 +87,15 @@ pub(crate) struct ScratchBuffers {
     pub power_seen: Vec<u32>,
     pub dirty_power_tiles: Vec<usize>,
     pub power_dirty_initialized: bool,
+    pub cached_power_valid: bool,
+    pub cached_power_version: u64,
+    pub cached_hydro_total: u32,
+    pub cached_active_plants_hash: u64,
+    pub cached_hvac_active: bool,
+    pub cached_total_demand: u64,
+    pub dial_stamp: u32,
+    pub dial_finalized: Vec<u32>,
+    pub power_buckets: Vec<Vec<(usize, usize)>>,
     pub best_voltage: Vec<u8>,
     pub source_plant: Vec<Option<usize>>,
     pub comp_tiles: Vec<usize>,
@@ -122,6 +131,8 @@ pub struct World {
     pub buildings: Vec<Building>,
     pub(crate) next_building_id: u32,
     pub road_version: u64,
+    #[serde(default)]
+    pub power_version: u64,
     pub tick: u64,
     pub funds: i64,
     pub rng: ChaCha8Rng,
@@ -160,6 +171,7 @@ impl World {
             buildings: Vec::new(),
             next_building_id: 1,
             road_version: 0,
+            power_version: 0,
             tick: 0,
             funds: 0,
             rng: ChaCha8Rng::seed_from_u64(seed),
@@ -239,6 +251,7 @@ impl World {
             .index(x, y)
             .ok_or_else(|| format!("out of bounds: ({x}, {y})"))?;
         self.tiles[i] = tile;
+        self.power_version = self.power_version.wrapping_add(1);
         if tile.water_depth > 0 || tile.soil_moisture > 0 {
             self.mark_hydro_chunk_active(x, y);
         }

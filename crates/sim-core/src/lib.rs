@@ -1018,4 +1018,159 @@ mod tests {
         assert_eq!(a.avg_congestion, b.avg_congestion);
         assert_eq!(a.to_json().unwrap(), b.to_json().unwrap());
     }
+
+    #[test]
+    fn power_cache_invalidation_on_topology_upgrade_and_hydro_change() {
+        let mut w = World::new(48, 32, 505);
+        w.funds = 1_000_000;
+        // Build PowerPlant (12x12) at (0, 0) and ZoneR (6x6, f=2) at (12, 0)
+        w.apply_command(Command::Build {
+            x: 0,
+            y: 0,
+            w: 12,
+            h: 12,
+            floors: 1,
+            kind: TileKind::PowerPlant,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 12,
+            y: 0,
+            w: 6,
+            h: 6,
+            floors: 2,
+            kind: TileKind::ZoneR,
+        })
+        .unwrap();
+
+        w.step(2);
+        assert!(w.get_tile(12, 0).unwrap().powered);
+        assert!(w.get_tile(18, 0).unwrap().voltage == 0);
+
+        // 1) Topology change: add a second ZoneR at (18, 0) -> cache invalidates and powers it immediately
+        let v_before = w.power_version;
+        w.apply_command(Command::Build {
+            x: 18,
+            y: 0,
+            w: 6,
+            h: 6,
+            floors: 2,
+            kind: TileKind::ZoneR,
+        })
+        .unwrap();
+        assert_ne!(w.power_version, v_before);
+        w.step(1);
+        assert!(w.get_tile(18, 0).unwrap().powered);
+        assert!(w.get_tile(18, 0).unwrap().voltage > 0);
+
+        // 2) UpgradeFloors invalidates power_version
+        let zr_id = w.get_tile(18, 0).unwrap().building_id.unwrap();
+        let v_before = w.power_version;
+        w.apply_command(Command::UpgradeFloors {
+            building_id: zr_id,
+            target_floors: 4,
+        })
+        .unwrap();
+        assert_ne!(w.power_version, v_before);
+        w.step(1);
+        assert!(w.get_tile(18, 0).unwrap().powered);
+
+        // 3) Bulldozing PowerPlant invalidates cache and clears voltage on next tick
+        w.apply_command(Command::Bulldoze { x: 0, y: 0 }).unwrap();
+        w.step(1);
+        assert!(!w.get_tile(12, 0).unwrap().powered);
+        assert_eq!(w.get_tile(12, 0).unwrap().voltage, 0);
+
+        // 4) HydroDam output change invalidates cache even without power_version change
+        for y in 0..8 {
+            for x in 0..12 {
+                w.set_tile(
+                    x,
+                    y,
+                    Tile {
+                        kind: TileKind::Water,
+                        elevation: 2,
+                        ..Tile::default()
+                    },
+                )
+                .unwrap();
+            }
+        }
+        w.apply_command(Command::Build {
+            x: 0,
+            y: 0,
+            w: 12,
+            h: 6,
+            floors: 1,
+            kind: TileKind::HydroDam,
+        })
+        .unwrap();
+        let dam_id = w.get_tile(0, 0).unwrap().building_id.unwrap();
+        w.get_building_mut(dam_id).unwrap().hydro_output = 0;
+        systems::update_power(&mut w);
+        assert!(!w.get_tile(12, 0).unwrap().powered);
+
+        // Increase hydro_output without changing power_version -> cache must detect hydro_total change
+        w.get_building_mut(dam_id).unwrap().hydro_output = 5_000;
+        systems::update_power(&mut w);
+        assert!(w.get_tile(12, 0).unwrap().powered);
+        assert!(w.get_tile(12, 0).unwrap().voltage > 0);
+    }
+
+    #[test]
+    fn power_cache_save_load_30_tick_determinism() {
+        let mut orig = World::with_terrain(64, 64, 506);
+        orig.funds = 1_000_000;
+        orig.set_dynamic_weather(true);
+        orig.apply_command(Command::Build {
+            x: 4,
+            y: 4,
+            w: 12,
+            h: 12,
+            floors: 1,
+            kind: TileKind::PowerPlant,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 16,
+            y: 4,
+            w: 8,
+            h: 8,
+            floors: 4,
+            kind: TileKind::ZoneR,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 24,
+            y: 4,
+            w: 8,
+            h: 8,
+            floors: 3,
+            kind: TileKind::ZoneC,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 16,
+            y: 12,
+            w: 20,
+            h: 4,
+            floors: 1,
+            kind: TileKind::Road,
+        })
+        .unwrap();
+
+        orig.step(10);
+        let saved = orig.to_json().unwrap();
+        let mut reloaded = World::from_json(&saved).unwrap();
+
+        orig.step(30);
+        reloaded.step(30);
+
+        assert_eq!(orig.funds, reloaded.funds);
+        assert_eq!(orig.residents, reloaded.residents);
+        for (a, b) in orig.tiles.iter().zip(reloaded.tiles.iter()) {
+            assert_eq!(a.voltage, b.voltage);
+            assert_eq!(a.powered, b.powered);
+        }
+    }
 }
