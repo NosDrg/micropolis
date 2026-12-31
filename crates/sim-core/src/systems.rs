@@ -1,3 +1,5 @@
+use rand::Rng;
+
 use crate::building::Building;
 use crate::tile::TileKind;
 use crate::world::World;
@@ -846,53 +848,111 @@ pub fn update_environment(world: &mut World) {
     world.scratch.coarse_school_bonus = coarse_school_bonus;
 }
 
+#[inline]
+pub fn local_housing_affordability(land_value: u8, tax_rate: u8) -> u8 {
+    (100i32 - (land_value as i32 * 55 / 255) - (tax_rate as i32 * 2)).clamp(0, 100) as u8
+}
+
 fn recompute_population_and_demand(world: &mut World) {
     let mut residents: u32 = 0;
     let mut c_jobs: u32 = 0;
     let mut i_jobs: u32 = 0;
+    let mut active_c_jobs: u32 = 0;
+    let mut active_i_jobs: u32 = 0;
+    let mut aff_sum: u32 = 0;
+    let mut zone_r_count: u32 = 0;
+    let mut has_active_power = false;
+    let mut has_active_water = false;
 
     for b in &world.buildings {
         let floor_area = b.area() * (b.floors as u32);
         match b.kind {
-            TileKind::ZoneR => residents = residents.saturating_add(floor_area / 2),
-            TileKind::ZoneC => c_jobs = c_jobs.saturating_add(floor_area / 3),
-            TileKind::ZoneI => i_jobs = i_jobs.saturating_add(floor_area / 2),
+            TileKind::ZoneR => {
+                residents = residents.saturating_add(floor_area / 2);
+                let cx = b.x + (b.w as usize) / 2;
+                let cy = b.y + (b.h as usize) / 2;
+                let lv = world.land_value_at(cx, cy);
+                aff_sum += local_housing_affordability(lv, world.tax_rate) as u32;
+                zone_r_count += 1;
+            }
+            TileKind::ZoneC => {
+                let cap = floor_area / 3;
+                c_jobs = c_jobs.saturating_add(cap);
+                if b.powered && b.watered {
+                    active_c_jobs = active_c_jobs.saturating_add(cap);
+                }
+            }
+            TileKind::ZoneI => {
+                let cap = floor_area / 2;
+                i_jobs = i_jobs.saturating_add(cap);
+                if b.powered && b.watered {
+                    active_i_jobs = active_i_jobs.saturating_add(cap);
+                }
+            }
+            TileKind::PowerPlant | TileKind::HydroDam if b.powered => {
+                has_active_power = true;
+            }
+            TileKind::WaterPump if b.powered && b.watered => {
+                has_active_water = true;
+            }
             _ => {}
         }
     }
 
     let jobs = c_jobs.saturating_add(i_jobs);
+    let jobs_available = active_c_jobs.saturating_add(active_i_jobs);
     let workforce = (residents * 60) / 100;
-    let employed = workforce.min(jobs);
+    let employed = workforce.min(jobs_available);
+    let unemployed = workforce.saturating_sub(employed);
     let unemployment_rate = if workforce == 0 {
         0
     } else {
-        (((workforce - employed) * 100) / workforce) as u8
+        ((unemployed * 100) / workforce) as u8
+    };
+    let housing_affordability = if zone_r_count == 0 {
+        local_housing_affordability(BASE_LAND_VALUE, world.tax_rate)
+    } else {
+        (aff_sum / zone_r_count).min(100) as u8
     };
 
-    let tax_mod = (7 - world.tax_rate as i16) * 8;
-    let r_demand = (40
+    let tax_mod = (7 - world.tax_rate as i32) * 6;
+    let job_balance = if jobs_available >= workforce {
+        let surplus = jobs_available - workforce;
+        20 + ((surplus / 10).min(25) as i32)
+    } else {
+        -(unemployment_rate as i32)
+    };
+    let aff_mod = (housing_affordability as i32 - 50) / 2;
+    let r_demand = (30 + tax_mod + (world.happiness as i32 - 50) / 2 + job_balance + aff_mod)
+        .clamp(-100, 100) as i16;
+
+    let purchasing_power = (residents / 10).saturating_add(employed / 5);
+    let c_supply = active_c_jobs / 6;
+    let c_demand = (20 + tax_mod + (purchasing_power.min(60) as i32) - (c_supply.min(60) as i32))
+        .clamp(-100, 100) as i16;
+
+    let labor_supply = (workforce / 10).saturating_add(unemployed / 5);
+    let i_supply = active_i_jobs / 8;
+    let utility_bonus = if has_active_power && has_active_water {
+        15
+    } else {
+        -15
+    };
+    let i_demand = (20
         + tax_mod
-        + (world.happiness as i16 - 50)
-        + if jobs >= workforce {
-            25
-        } else {
-            -(unemployment_rate as i16)
-        })
-    .clamp(-100, 100);
-    let c_demand =
-        (20 + tax_mod + ((residents / 10).min(50) as i16) - ((c_jobs / 8).min(50) as i16))
-            .clamp(-100, 100);
-    let i_demand = (30
-        + tax_mod
-        + if workforce > jobs { 30 } else { 0 }
-        - ((i_jobs / 12).min(40) as i16))
-    .clamp(-100, 100);
+        + utility_bonus
+        + (labor_supply.min(50) as i32)
+        - (i_supply.min(50) as i32))
+    .clamp(-100, 100) as i16;
 
     world.residents = residents;
+    world.workforce = workforce;
     world.jobs = jobs;
+    world.jobs_available = jobs_available;
     world.employed = employed;
+    world.unemployed = unemployed;
     world.unemployment_rate = unemployment_rate;
+    world.housing_affordability = housing_affordability;
     world.r_demand = r_demand;
     world.c_demand = c_demand;
     world.i_demand = i_demand;
@@ -900,6 +960,65 @@ fn recompute_population_and_demand(world: &mut World) {
 
 pub fn update_zones_and_economy(world: &mut World) {
     recompute_population_and_demand(world);
+
+    if world.tick > 0 && world.tick % ZONE_GROWTH_INTERVAL == 0 {
+        let r_demand = world.r_demand;
+        let c_demand = world.c_demand;
+        let i_demand = world.i_demand;
+        let happiness = world.happiness;
+        let tax_rate = world.tax_rate;
+        let mut grew_any = false;
+
+        for idx in 0..world.buildings.len() {
+            let b = &world.buildings[idx];
+            if !b.powered || !b.watered {
+                continue;
+            }
+            let max_f = crate::building::max_floors(b.kind);
+            if b.floors >= max_f {
+                continue;
+            }
+            let chance: i32 = match b.kind {
+                TileKind::ZoneR => {
+                    if r_demand <= 0 || happiness < 35 {
+                        continue;
+                    }
+                    let cx = b.x + (b.w as usize) / 2;
+                    let cy = b.y + (b.h as usize) / 2;
+                    let lv = world.land_value_at(cx, cy);
+                    let local_aff = local_housing_affordability(lv, tax_rate);
+                    let mut c = (20 + (r_demand as i32 / 2) + (lv as i32 / 6)).clamp(5, 85);
+                    if local_aff < 40 {
+                        c = (c * (local_aff as i32 + 5) / 55).clamp(2, 25);
+                    }
+                    c
+                }
+                TileKind::ZoneC => {
+                    if c_demand <= 0 {
+                        continue;
+                    }
+                    (15 + (c_demand as i32 / 2)).clamp(5, 70)
+                }
+                TileKind::ZoneI => {
+                    if i_demand <= 0 {
+                        continue;
+                    }
+                    (15 + (i_demand as i32 / 2)).clamp(5, 70)
+                }
+                _ => continue,
+            };
+
+            if world.rng.gen_range(0..100) < (chance as u32) {
+                world.buildings[idx].floors += 1;
+                grew_any = true;
+            }
+        }
+
+        if grew_any {
+            world.water_version = world.water_version.wrapping_add(1);
+            recompute_population_and_demand(world);
+        }
+    }
 
     if world.tick > 0 && world.tick % ECONOMY_INTERVAL == 0 {
         let mut base_tax: i64 = 0;
@@ -909,7 +1028,10 @@ pub fn update_zones_and_economy(world: &mut World) {
             let floor_area = (b.area() as i64) * (b.floors as i64);
             match b.kind {
                 TileKind::ZoneR | TileKind::ZoneC | TileKind::ZoneI => {
-                    base_tax += (floor_area / 2).max(1);
+                    let cx = b.x + (b.w as usize) / 2;
+                    let cy = b.y + (b.h as usize) / 2;
+                    let lv = world.land_value_at(cx, cy) as i64;
+                    base_tax += ((floor_area / 2).max(1) * (100 + lv)) / 150;
                 }
                 TileKind::Road | TileKind::Park => upkeep += 2,
                 TileKind::Avenue => upkeep += 4,
@@ -986,6 +1108,7 @@ pub fn update_zones_and_economy(world: &mut World) {
             let mut powered_res: u32 = 0;
             let mut watered_res: u32 = 0;
             let mut safe_res: u32 = 0;
+            let mut unaffordable_res: u32 = 0;
             let mut lv_weighted: u64 = 0;
             let mut pol_weighted: u64 = 0;
 
@@ -1018,7 +1141,11 @@ pub fn update_zones_and_economy(world: &mut World) {
                     }
                     let cx = b.x + (b.w as usize) / 2;
                     let cy = b.y + (b.h as usize) / 2;
-                    lv_weighted += (world.land_value_at(cx, cy) as u64) * (res as u64);
+                    let lv = world.land_value_at(cx, cy);
+                    if local_housing_affordability(lv, world.tax_rate) < 40 {
+                        unaffordable_res += res;
+                    }
+                    lv_weighted += (lv as u64) * (res as u64);
                     pol_weighted += (world.pollution_at(cx, cy) as u64) * (res as u64);
                 }
             }
@@ -1030,6 +1157,7 @@ pub fn update_zones_and_economy(world: &mut World) {
             let edu_pct = ((educated_residents as u64 * 100) / res_total as u64).min(100) as i32;
             let avg_lv = (lv_weighted / res_total as u64) as i32;
             let avg_pol = (pol_weighted / res_total as u64) as i32;
+            let unaffordable_penalty = ((unaffordable_res as u64 * 8) / res_total as u64) as i32;
             let congestion_penalty = if world.avg_congestion > 60 {
                 ((world.avg_congestion as i32 - 60) / 10).min(10)
             } else {
@@ -1043,6 +1171,7 @@ pub fn update_zones_and_economy(world: &mut World) {
                 + (edu_pct * 10) / 100
                 + (7 - world.tax_rate as i32) * 3
                 - (world.unemployment_rate as i32) / 3
+                - unaffordable_penalty
                 - congestion_penalty
                 + (avg_lv - 50) / 5
                 - avg_pol / 5;

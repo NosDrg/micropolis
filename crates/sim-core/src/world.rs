@@ -152,9 +152,17 @@ pub struct World {
     pub debt: i64,
     pub happiness: u8,
     pub residents: u32,
+    #[serde(default)]
+    pub workforce: u32,
     pub jobs: u32,
+    #[serde(default)]
+    pub jobs_available: u32,
     pub employed: u32,
+    #[serde(default)]
+    pub unemployed: u32,
     pub unemployment_rate: u8,
+    #[serde(default)]
+    pub housing_affordability: u8,
     pub r_demand: i16,
     pub c_demand: i16,
     pub i_demand: i16,
@@ -192,9 +200,13 @@ impl World {
             debt: 0,
             happiness: 70,
             residents: 0,
+            workforce: 0,
             jobs: 0,
+            jobs_available: 0,
             employed: 0,
+            unemployed: 0,
             unemployment_rate: 0,
+            housing_affordability: 76,
             r_demand: 50,
             c_demand: 50,
             i_demand: 50,

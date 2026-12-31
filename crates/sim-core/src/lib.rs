@@ -1328,4 +1328,374 @@ mod tests {
             assert_eq!(a.watered, b.watered);
         }
     }
+
+    #[test]
+    fn workforce_and_employment_invariants() {
+        let mut w = World::new(48, 24, 401);
+        w.funds = 1_000_000;
+        // PowerPlant + WaterPump + Water
+        w.apply_command(Command::Build {
+            x: 0,
+            y: 0,
+            w: 12,
+            h: 12,
+            floors: 1,
+            kind: TileKind::PowerPlant,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 12,
+            y: 0,
+            w: 6,
+            h: 6,
+            floors: 1,
+            kind: TileKind::WaterPump,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 12,
+            y: 6,
+            w: 6,
+            h: 2,
+            floors: 1,
+            kind: TileKind::Water,
+        })
+        .unwrap();
+        // ZoneR: 10x10x4 => 200 residents => workforce = 120
+        w.apply_command(Command::Build {
+            x: 18,
+            y: 0,
+            w: 10,
+            h: 10,
+            floors: 4,
+            kind: TileKind::ZoneR,
+        })
+        .unwrap();
+        // ZoneC: 6x6x3 => 36 active jobs (powered & watered)
+        w.apply_command(Command::Build {
+            x: 28,
+            y: 0,
+            w: 6,
+            h: 6,
+            floors: 3,
+            kind: TileKind::ZoneC,
+        })
+        .unwrap();
+        // ZoneI: 6x6x2 => 36 active jobs (powered & watered)
+        w.apply_command(Command::Build {
+            x: 34,
+            y: 0,
+            w: 6,
+            h: 6,
+            floors: 2,
+            kind: TileKind::ZoneI,
+        })
+        .unwrap();
+
+        w.step(1);
+        assert_eq!(w.residents, 200);
+        assert_eq!(w.workforce, (w.residents * 60) / 100);
+        assert_eq!(w.workforce, 120);
+        assert_eq!(w.jobs_available, 72);
+        assert_eq!(w.employed, w.workforce.min(w.jobs_available));
+        assert_eq!(w.employed, 72);
+        assert_eq!(w.unemployed, w.workforce - w.employed);
+        assert_eq!(w.unemployed, 48);
+    }
+
+    #[test]
+    fn housing_affordability_tradeoff_slows_zone_r_growth() {
+        let setup_city = |tax_rate: u8, add_parks: bool| {
+            let mut w = World::new(64, 32, 402);
+            w.funds = 2_000_000;
+            w.apply_command(Command::SetTaxRate { rate: tax_rate })
+                .unwrap();
+            w.apply_command(Command::Build {
+                x: 0,
+                y: 0,
+                w: 12,
+                h: 12,
+                floors: 1,
+                kind: TileKind::PowerPlant,
+            })
+            .unwrap();
+            w.apply_command(Command::Build {
+                x: 12,
+                y: 0,
+                w: 6,
+                h: 6,
+                floors: 1,
+                kind: TileKind::WaterPump,
+            })
+            .unwrap();
+            w.apply_command(Command::Build {
+                x: 12,
+                y: 6,
+                w: 6,
+                h: 2,
+                floors: 1,
+                kind: TileKind::Water,
+            })
+            .unwrap();
+            // Abundant jobs so r_demand stays positive
+            w.apply_command(Command::Build {
+                x: 18,
+                y: 0,
+                w: 12,
+                h: 12,
+                floors: 4,
+                kind: TileKind::ZoneI,
+            })
+            .unwrap();
+            // Multiple ZoneR buildings to smooth RNG variance
+            for i in 0..4 {
+                w.apply_command(Command::Build {
+                    x: 30 + i * 6,
+                    y: 0,
+                    w: 6,
+                    h: 6,
+                    floors: 1,
+                    kind: TileKind::ZoneR,
+                })
+                .unwrap();
+            }
+            if add_parks {
+                // High land value via dense Parks + Schools around ZoneR
+                w.apply_command(Command::Build {
+                    x: 30,
+                    y: 8,
+                    w: 24,
+                    h: 8,
+                    floors: 1,
+                    kind: TileKind::Park,
+                })
+                .unwrap();
+                w.apply_command(Command::Build {
+                    x: 30,
+                    y: 16,
+                    w: 24,
+                    h: 8,
+                    floors: 1,
+                    kind: TileKind::Park,
+                })
+                .unwrap();
+                w.apply_command(Command::Build {
+                    x: 18,
+                    y: 12,
+                    w: 12,
+                    h: 12,
+                    floors: 1,
+                    kind: TileKind::Park,
+                })
+                .unwrap();
+            }
+            w
+        };
+
+        let mut moderate = setup_city(5, false);
+        let mut expensive = setup_city(18, true);
+
+        // Push expensive land_value high so local affordability drops well below 40
+        moderate.step(1);
+        expensive.step(1);
+        for lv in &mut expensive.coarse.land_value {
+            *lv = 250;
+        }
+        // Recompute once after land_value override
+        systems::update_zones_and_economy(&mut expensive);
+        assert!(
+            expensive.housing_affordability < 40,
+            "expected expensive affordability < 40, got {}",
+            expensive.housing_affordability
+        );
+        assert!(
+            expensive.housing_affordability < moderate.housing_affordability,
+            "expected expensive ({}) < moderate ({})",
+            expensive.housing_affordability,
+            moderate.housing_affordability
+        );
+
+        // Step 60 ticks (12 growth intervals)
+        for _ in 0..60 {
+            moderate.step(1);
+            expensive.step(1);
+            // Keep high land value pressure on expensive city
+            for lv in &mut expensive.coarse.land_value {
+                *lv = 250;
+            }
+        }
+
+        let mod_floors: u32 = moderate
+            .buildings
+            .iter()
+            .filter(|b| b.kind == TileKind::ZoneR)
+            .map(|b| b.floors as u32)
+            .sum();
+        let exp_floors: u32 = expensive
+            .buildings
+            .iter()
+            .filter(|b| b.kind == TileKind::ZoneR)
+            .map(|b| b.floors as u32)
+            .sum();
+        assert!(
+            exp_floors < mod_floors,
+            "expected expensive ZoneR floors ({exp_floors}) < moderate ZoneR floors ({mod_floors})"
+        );
+    }
+
+    #[test]
+    fn capacity_aware_traffic_spillover_to_second_workplace() {
+        let mut w = World::new(80, 32, 403);
+        w.funds = 2_000_000;
+
+        // 3 ZoneR buildings on the left, each 6x6x2 => 36 residents => 21 commuters each
+        for i in 0..3 {
+            w.apply_command(Command::Build {
+                x: 2 + i * 6,
+                y: 4,
+                w: 6,
+                h: 6,
+                floors: 2,
+                kind: TileKind::ZoneR,
+            })
+            .unwrap();
+        }
+        // Closer workplace: ZoneC 6x6x1 at x=24 => 12 jobs (saturated by first ZoneR's 21 commuters!)
+        w.apply_command(Command::Build {
+            x: 24,
+            y: 4,
+            w: 6,
+            h: 6,
+            floors: 1,
+            kind: TileKind::ZoneC,
+        })
+        .unwrap();
+        // Farther workplace: ZoneI 6x6x4 at x=50 => 72 jobs (absorbs remaining ZoneR commuters)
+        w.apply_command(Command::Build {
+            x: 50,
+            y: 4,
+            w: 6,
+            h: 6,
+            floors: 4,
+            kind: TileKind::ZoneI,
+        })
+        .unwrap();
+        // Connecting Road along y=10..14 from x=2 to x=56
+        w.apply_command(Command::Build {
+            x: 2,
+            y: 10,
+            w: 54,
+            h: 4,
+            floors: 1,
+            kind: TileKind::Road,
+        })
+        .unwrap();
+
+        w.step(5);
+        assert_eq!(w.commuters.len(), 3);
+        let to_first = w.commuters.iter().filter(|c| c.work == (24, 4)).count();
+        let to_second = w.commuters.iter().filter(|c| c.work == (50, 4)).count();
+        assert_eq!(
+            to_first, 1,
+            "first workplace (12 jobs) should saturate after 1 ZoneR (21 commuters)"
+        );
+        assert_eq!(
+            to_second, 2,
+            "remaining 2 ZoneR buildings should spill over to the second workplace"
+        );
+    }
+
+    #[test]
+    fn save_load_v3_determinism_economy_and_traffic() {
+        let mut orig = World::new(64, 32, 404);
+        orig.funds = 2_000_000;
+        orig.apply_command(Command::Build {
+            x: 0,
+            y: 0,
+            w: 12,
+            h: 12,
+            floors: 1,
+            kind: TileKind::PowerPlant,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 12,
+            y: 0,
+            w: 6,
+            h: 6,
+            floors: 1,
+            kind: TileKind::WaterPump,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 12,
+            y: 6,
+            w: 6,
+            h: 2,
+            floors: 1,
+            kind: TileKind::Water,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 18,
+            y: 0,
+            w: 6,
+            h: 6,
+            floors: 2,
+            kind: TileKind::ZoneR,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 24,
+            y: 0,
+            w: 6,
+            h: 6,
+            floors: 2,
+            kind: TileKind::ZoneR,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 30,
+            y: 0,
+            w: 6,
+            h: 6,
+            floors: 1,
+            kind: TileKind::ZoneC,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 42,
+            y: 0,
+            w: 6,
+            h: 6,
+            floors: 2,
+            kind: TileKind::ZoneI,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 18,
+            y: 6,
+            w: 30,
+            h: 4,
+            floors: 1,
+            kind: TileKind::Road,
+        })
+        .unwrap();
+
+        orig.step(10);
+        let saved = orig.to_json().unwrap();
+        assert!(saved.contains("\"version\":3"));
+        let mut reloaded = World::from_json(&saved).unwrap();
+
+        orig.step(30);
+        reloaded.step(30);
+
+        assert_eq!(orig.workforce, reloaded.workforce);
+        assert_eq!(orig.jobs_available, reloaded.jobs_available);
+        assert_eq!(orig.employed, reloaded.employed);
+        assert_eq!(orig.unemployed, reloaded.unemployed);
+        assert_eq!(orig.housing_affordability, reloaded.housing_affordability);
+        assert_eq!(orig.avg_congestion, reloaded.avg_congestion);
+        assert_eq!(orig.commuters, reloaded.commuters);
+    }
 }

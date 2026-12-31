@@ -246,6 +246,13 @@ fn find_road_path_idx_stamped(
     None
 }
 
+#[derive(Debug, Clone, Copy)]
+struct WorkplaceState {
+    pos: (usize, usize),
+    entry_idx: usize,
+    remaining_jobs: u32,
+}
+
 pub fn update_traffic(world: &mut World) {
     if world.tick == 0 || world.tick % TRAFFIC_INTERVAL != 0 {
         return;
@@ -254,9 +261,16 @@ pub fn update_traffic(world: &mut World) {
     let (w, h) = (world.width, world.height);
     let n = w * h;
 
+    // Prefer active (powered & watered) workplaces; fall back to all workplaces only if none are active
+    // (preserves isolated traffic-only unit tests without utilities).
+    let any_active_workplace = world
+        .buildings
+        .iter()
+        .any(|b| matches!(b.kind, TileKind::ZoneC | TileKind::ZoneI) && b.powered && b.watered);
+
     // Collect ZoneR homes and ZoneC/ZoneI workplaces deterministically by building_id
     let mut homes: Vec<(u32, (usize, usize), u32, usize)> = Vec::new();
-    let mut workplaces: BTreeMap<u32, ((usize, usize), usize)> = BTreeMap::new();
+    let mut workplaces: BTreeMap<u32, WorkplaceState> = BTreeMap::new();
 
     for b in &world.buildings {
         match b.kind {
@@ -271,10 +285,26 @@ pub fn update_traffic(world: &mut World) {
                 }
             }
             TileKind::ZoneC | TileKind::ZoneI => {
+                if any_active_workplace && !(b.powered && b.watered) {
+                    continue;
+                }
                 if let Some(entry) =
                     building_entry_tile(world, b.x, b.y, b.w as usize, b.h as usize)
                 {
-                    workplaces.insert(b.id, ((b.x, b.y), entry));
+                    let floor_area = b.area() * (b.floors as u32);
+                    let cap = if b.kind == TileKind::ZoneC {
+                        floor_area / 3
+                    } else {
+                        floor_area / 2
+                    };
+                    workplaces.insert(
+                        b.id,
+                        WorkplaceState {
+                            pos: (b.x, b.y),
+                            entry_idx: entry,
+                            remaining_jobs: cap,
+                        },
+                    );
                 }
             }
             _ => {}
@@ -285,30 +315,22 @@ pub fn update_traffic(world: &mut World) {
     // Take route_cache out of scratch for borrow-friendly updates
     let mut route_cache = std::mem::take(&mut world.scratch.route_cache);
 
-    // Validate cached routes BEFORE clearing previous tick's congestion
-    let mut active_routes: Vec<(u32, (usize, usize), u32, u32, Vec<usize>)> =
-        Vec::with_capacity(homes.len());
-    let mut needs_recompute: Vec<(u32, (usize, usize), u32, usize)> = Vec::new();
-
-    for (home_id, home_pos, residents, entry_idx) in homes {
-        let cache_valid = route_cache.get(&home_id).is_some_and(|r| {
-            r.road_version == world.road_version
-                && workplaces.contains_key(&r.dst_building_id)
-                && !r.path.is_empty()
-                && r.path.iter().all(|&idx| is_passable_road(&world.tiles[idx]))
-                && (world.tick.saturating_sub(r.computed_tick) < ROUTE_CACHE_TTL
-                    || r.path
-                        .iter()
-                        .all(|&idx| world.tiles[idx].congestion < ROUTE_REROUTE_CONGESTION))
-        });
-
-        if cache_valid {
-            let r = route_cache.get(&home_id).unwrap();
-            active_routes.push((home_id, home_pos, residents, r.dst_building_id, r.path.clone()));
-        } else {
-            needs_recompute.push((home_id, home_pos, residents, entry_idx));
-        }
-    }
+    // Check road_version, drivability, and previous tick's congestion BEFORE clearing dirty_traffic_tiles
+    let pre_valid: Vec<bool> = homes
+        .iter()
+        .map(|&(home_id, _, _, _)| {
+            route_cache.get(&home_id).is_some_and(|r| {
+                r.road_version == world.road_version
+                    && workplaces.contains_key(&r.dst_building_id)
+                    && !r.path.is_empty()
+                    && r.path.iter().all(|&idx| is_passable_road(&world.tiles[idx]))
+                    && (world.tick.saturating_sub(r.computed_tick) < ROUTE_CACHE_TTL
+                        || r.path
+                            .iter()
+                            .all(|&idx| world.tiles[idx].congestion < ROUTE_REROUTE_CONGESTION))
+            })
+        })
+        .collect();
 
     // Clear ONLY dirty traffic tiles from the previous tick (no 1M-tile full-grid scan)
     // Clearing before A* guarantees identical routing whether RouteCache is warm or cold after reload.
@@ -330,17 +352,50 @@ pub fn update_traffic(world: &mut World) {
     dirty.clear();
     world.commuters.clear();
 
-    // Recompute missing/invalidated routes via stamped A*
+    // Assign homes to workplaces in deterministic building_id order with capacity-aware spillover
+    let mut active_routes: Vec<(u32, (usize, usize), u32, u32, Vec<usize>)> =
+        Vec::with_capacity(homes.len());
+
     if !workplaces.is_empty() {
-        for (home_id, home_pos, residents, start_idx) in needs_recompute {
-            let mut candidates: Vec<(u32, (usize, usize), usize)> = workplaces
+        for (i, &(home_id, home_pos, residents, start_idx)) in homes.iter().enumerate() {
+            let commuters = ((residents * 60) / 100).max(1);
+
+            let can_reuse = pre_valid[i]
+                && route_cache.get(&home_id).is_some_and(|r| {
+                    workplaces
+                        .get(&r.dst_building_id)
+                        .is_some_and(|wp| wp.remaining_jobs > 0)
+                });
+
+            if can_reuse {
+                let r = route_cache.get(&home_id).unwrap();
+                let dst_id = r.dst_building_id;
+                let path = r.path.clone();
+                if let Some(wp) = workplaces.get_mut(&dst_id) {
+                    let take = commuters.min(wp.remaining_jobs);
+                    wp.remaining_jobs -= take;
+                }
+                active_routes.push((home_id, home_pos, residents, dst_id, path));
+                continue;
+            }
+
+            // Pick nearest reachable workplace with remaining_jobs > 0 (by Manhattan distance, tie-broken by building_id),
+            // falling back to nearest active workplace only if all workplaces are full.
+            let mut candidates: Vec<(bool, u32, u32, usize)> = workplaces
                 .iter()
-                .map(|(&wid, &(wpos, wentry))| (wid, wpos, wentry))
+                .map(|(&wid, wp)| {
+                    (
+                        wp.remaining_jobs == 0,
+                        manhattan(home_pos, wp.pos),
+                        wid,
+                        wp.entry_idx,
+                    )
+                })
                 .collect();
-            candidates.sort_by_key(|&(wid, wpos, _)| (manhattan(home_pos, wpos), wid));
+            candidates.sort_unstable_by_key(|&(is_full, dist, wid, _)| (is_full, dist, wid));
 
             let mut found = None;
-            for (wid, _wpos, goal_idx) in candidates {
+            for (_, _, wid, goal_idx) in candidates {
                 if let Some(path) = find_road_path_idx_stamped(world, start_idx, goal_idx) {
                     found = Some((wid, path));
                     break;
@@ -348,6 +403,10 @@ pub fn update_traffic(world: &mut World) {
             }
 
             if let Some((dst_id, path)) = found {
+                if let Some(wp) = workplaces.get_mut(&dst_id) {
+                    let take = commuters.min(wp.remaining_jobs);
+                    wp.remaining_jobs -= take;
+                }
                 route_cache.insert(
                     home_id,
                     CachedRoute {
@@ -398,7 +457,7 @@ pub fn update_traffic(world: &mut World) {
         }
         let work_pos = workplaces
             .get(&dst_id)
-            .map(|&(pos, _)| pos)
+            .map(|wp| wp.pos)
             .unwrap_or(home_pos);
         world.commuters.push(Commuter {
             home: home_pos,
