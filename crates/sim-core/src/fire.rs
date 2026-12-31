@@ -35,7 +35,11 @@ impl PartialOrd for FireNode {
 }
 
 fn is_fire_drivable(t: &Tile) -> bool {
-    matches!(t.kind, TileKind::Road | TileKind::Avenue) && t.water_depth < 15
+    match t.kind {
+        TileKind::Road | TileKind::Avenue => t.water_depth < 15,
+        TileKind::Bridge => t.water_depth < 30,
+        _ => false,
+    }
 }
 
 fn fire_road_step_cost(t: &Tile) -> u32 {
@@ -45,7 +49,13 @@ fn fire_road_step_cost(t: &Tile) -> u32 {
     } else {
         0
     };
-    let shallow_flood_penalty = if t.water_depth >= 5 { 10 } else { 0 };
+    let shallow_flood_penalty = if t.kind == TileKind::Bridge {
+        if t.water_depth >= 20 { 10 } else { 0 }
+    } else if t.water_depth >= 5 {
+        10
+    } else {
+        0
+    };
     base + congestion_penalty + shallow_flood_penalty
 }
 

@@ -1394,4 +1394,113 @@ mod tests {
         // Shallow flood (depth 8): 3 * (10 + 10) = 60 in 41..=80 -> -10 (48)
         assert_eq!(run(0, 8), 48);
     }
+
+    #[test]
+    fn bridge_build_and_bulldoze_rules() {
+        let mut w = World::new(2, 1, 104);
+        w.funds = 100;
+        // Cannot build Bridge on Empty
+        assert!(w
+            .apply_command(Command::Build { x: 0, y: 0, kind: TileKind::Bridge })
+            .is_err());
+
+        // Build Bridge on Water
+        w.set_tile(
+            1,
+            0,
+            Tile { kind: TileKind::Water, elevation: 2, water_depth: 12, ..Tile::default() },
+        )
+        .unwrap();
+        w.apply_command(Command::Build { x: 1, y: 0, kind: TileKind::Bridge }).unwrap();
+        assert_eq!(w.get_tile(1, 0).unwrap().kind, TileKind::Bridge);
+        assert_eq!(w.funds, 60);
+
+        // Bulldoze Bridge restores Water preserving elevation and water_depth
+        w.apply_command(Command::Bulldoze { x: 1, y: 0 }).unwrap();
+        let restored = w.get_tile(1, 0).unwrap();
+        assert_eq!(restored.kind, TileKind::Water);
+        assert_eq!(restored.elevation, 2);
+        assert_eq!(restored.water_depth, 12);
+    }
+
+    #[test]
+    fn bridge_hydrology_pass_through() {
+        let mut w = World::new(4, 1, 105);
+        let elevs = [3u8, 2, 1, 0];
+        for (x, &e) in elevs.iter().enumerate() {
+            w.set_tile(
+                x,
+                0,
+                Tile {
+                    kind: TileKind::Water,
+                    elevation: e,
+                    water_depth: if x == 0 { 20 } else { 0 },
+                    ..Tile::default()
+                },
+            )
+            .unwrap();
+        }
+        w.apply_command(Command::Build { x: 1, y: 0, kind: TileKind::Bridge }).unwrap();
+
+        for _ in 0..5 {
+            hydrology::update_hydrology(&mut w);
+        }
+        assert!(
+            w.get_tile(2, 0).unwrap().water_depth > 0,
+            "Bridge must not block downstream river flow"
+        );
+    }
+
+    #[test]
+    fn bridge_cross_river_water_traffic_and_fire() {
+        let mut w = World::new(7, 3, 106);
+        // Vertical river along x = 3 (elevation 0)
+        for y in 0..3 {
+            w.apply_command(Command::Build { x: 3, y, kind: TileKind::Water }).unwrap();
+        }
+        // Bridge at (3, 1) connecting Road on left (1..=2, 1) and right (4..=5, 1)
+        w.apply_command(Command::Build { x: 1, y: 1, kind: TileKind::Road }).unwrap();
+        w.apply_command(Command::Build { x: 2, y: 1, kind: TileKind::Road }).unwrap();
+        w.apply_command(Command::Build { x: 3, y: 1, kind: TileKind::Bridge }).unwrap();
+        w.apply_command(Command::Build { x: 4, y: 1, kind: TileKind::Road }).unwrap();
+        w.apply_command(Command::Build { x: 5, y: 1, kind: TileKind::Road }).unwrap();
+
+        // Left bank: PowerPlant + WaterPump (adjacent to river at (3, 0)) + FireStation + ZoneR
+        w.apply_command(Command::Build { x: 1, y: 0, kind: TileKind::PowerPlant }).unwrap();
+        w.apply_command(Command::Build { x: 2, y: 0, kind: TileKind::WaterPump }).unwrap();
+        w.set_tile(
+            1,
+            2,
+            Tile { kind: TileKind::FireStation, powered: true, watered: true, ..Tile::default() },
+        )
+        .unwrap();
+        w.set_tile(2, 2, Tile { kind: TileKind::ZoneR, density: 2, ..Tile::default() }).unwrap();
+
+        // Right bank: ZoneR (for water + fire test) and ZoneI (for commuter test)
+        w.set_tile(5, 0, Tile { kind: TileKind::ZoneR, density: 2, ..Tile::default() }).unwrap();
+        w.apply_command(Command::Build { x: 5, y: 2, kind: TileKind::ZoneI }).unwrap();
+
+        // (a) Water pressure flows across Bridge to right-bank ZoneR
+        systems::update_power(&mut w);
+        systems::update_water(&mut w);
+        assert!(w.get_tile(5, 0).unwrap().watered);
+
+        // (b) A* commuters cross Bridge from ZoneR (2, 2) to ZoneI (5, 2)
+        let path = traffic::find_road_path(&w, (2, 2), (5, 2)).expect("expected path across bridge");
+        assert!(path.contains(&(3, 1)));
+
+        // (c) FireStation on left bank suppresses burning ZoneR on right bank across Bridge
+        w.tiles[5].fire_intensity = 50; // (5, 0)
+        w.tiles[2 * 7 + 1].powered = true;
+        w.tiles[2 * 7 + 1].watered = true;
+        fire::update_fire(&mut w);
+        assert!(w.get_tile(5, 0).unwrap().fire_intensity < 50);
+
+        // Extreme flood overtopping (water_depth >= 30) closes Bridge to fire trucks
+        w.tiles[5].fire_intensity = 50;
+        w.tiles[5].watered = false;
+        w.tiles[1 * 7 + 3].water_depth = 30;
+        fire::update_fire(&mut w);
+        assert_eq!(w.get_tile(5, 0).unwrap().fire_intensity, 58);
+    }
 }

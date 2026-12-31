@@ -25,6 +25,11 @@ impl World {
                         return Err("HydroDam can only be built on Water".to_string());
                     }
                     self.funds -= 250;
+                } else if kind == TileKind::Bridge {
+                    if tile.kind != TileKind::Water {
+                        return Err("Bridge can only be built on Water".to_string());
+                    }
+                    self.funds -= 40;
                 }
                 tile.kind = kind;
                 self.set_tile(x, y, tile)
@@ -33,9 +38,18 @@ impl World {
                 let mut tile = *self
                     .get_tile(x, y)
                     .ok_or_else(|| format!("out of bounds: ({x}, {y})"))?;
-                tile = Tile {
-                    elevation: tile.elevation,
-                    ..Tile::default()
+                tile = if tile.kind == TileKind::Bridge {
+                    Tile {
+                        kind: TileKind::Water,
+                        elevation: tile.elevation,
+                        water_depth: tile.water_depth,
+                        ..Tile::default()
+                    }
+                } else {
+                    Tile {
+                        elevation: tile.elevation,
+                        ..Tile::default()
+                    }
                 };
                 self.set_tile(x, y, tile)
             }

@@ -56,6 +56,7 @@ fn is_water_conductive(kind: TileKind) -> bool {
         TileKind::WaterPump
             | TileKind::Road
             | TileKind::Avenue
+            | TileKind::Bridge
             | TileKind::ZoneR
             | TileKind::ZoneC
             | TileKind::ZoneI
@@ -437,7 +438,7 @@ pub fn update_environment(world: &mut World) {
         for x in 0..w {
             let idx = y * w + x;
             let t = world.tiles[idx];
-            if matches!(t.kind, TileKind::Road | TileKind::Avenue) {
+            if matches!(t.kind, TileKind::Road | TileKind::Avenue | TileKind::Bridge) {
                 if t.traffic > 15 {
                     world.tiles[idx].pollution = world.tiles[idx].pollution.saturating_add(5);
                     for (nx, ny) in neighbors(w, h, x, y) {
@@ -649,7 +650,7 @@ pub fn update_zones_and_economy(world: &mut World) {
                 let mut max_traffic = 0u8;
                 for (nx, ny) in neighbors(w, h, x, y) {
                     let nt = world.tiles[ny * w + nx];
-                    if matches!(nt.kind, TileKind::Road | TileKind::Avenue) {
+                    if matches!(nt.kind, TileKind::Road | TileKind::Avenue | TileKind::Bridge) {
                         has_road = true;
                         max_traffic = max_traffic.max(nt.traffic);
                     }
@@ -714,6 +715,7 @@ pub fn update_zones_and_economy(world: &mut World) {
                 }
                 TileKind::Road | TileKind::Park => upkeep += 1,
                 TileKind::Avenue => upkeep += 2,
+                TileKind::Bridge => upkeep += 3,
                 TileKind::PowerPlant => upkeep += 15,
                 TileKind::HydroDam => upkeep += 2,
                 TileKind::WaterPump => upkeep += 10,

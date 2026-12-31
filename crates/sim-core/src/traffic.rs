@@ -10,8 +10,10 @@ pub const TRAFFIC_INTERVAL: u64 = 5;
 pub const CONGESTION_THRESHOLD: u8 = 10;
 pub const ROAD_CAPACITY: u32 = 20;
 pub const AVENUE_CAPACITY: u32 = 50;
+pub const BRIDGE_CAPACITY: u32 = 30;
 pub const BASE_COST_ROAD: u32 = 10;
 pub const BASE_COST_AVENUE: u32 = 8;
+pub const BASE_COST_BRIDGE: u32 = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Commuter {
@@ -47,21 +49,30 @@ impl PartialOrd for Node {
 }
 
 fn is_passable_road(tile: &crate::tile::Tile) -> bool {
-    matches!(tile.kind, TileKind::Road | TileKind::Avenue) && tile.water_depth < 15
+    match tile.kind {
+        TileKind::Road | TileKind::Avenue => tile.water_depth < 15,
+        TileKind::Bridge => tile.water_depth < 30,
+        _ => false,
+    }
 }
 
 fn road_step_cost(tile: &crate::tile::Tile) -> u32 {
-    let base = if tile.kind == TileKind::Avenue {
-        BASE_COST_AVENUE
-    } else {
-        BASE_COST_ROAD
+    let base = match tile.kind {
+        TileKind::Avenue => BASE_COST_AVENUE,
+        TileKind::Bridge => BASE_COST_BRIDGE,
+        _ => BASE_COST_ROAD,
     };
     let penalty = if tile.congestion > 50 {
         ((tile.congestion as u32) - 50) / 5
     } else {
         0
     };
-    let flood_penalty = if tile.water_depth >= crate::hydrology::ROAD_SLOW_THRESHOLD {
+    let flood_threshold = if tile.kind == TileKind::Bridge {
+        20
+    } else {
+        crate::hydrology::ROAD_SLOW_THRESHOLD
+    };
+    let flood_penalty = if tile.water_depth >= flood_threshold {
         crate::hydrology::ROAD_FLOOD_PENALTY
     } else {
         0
@@ -378,11 +389,11 @@ pub fn update_traffic(world: &mut World) {
     let mut active_roads: u32 = 0;
     for tile in &mut world.tiles {
         match tile.kind {
-            TileKind::Road | TileKind::Avenue => {
-                let cap = if tile.kind == TileKind::Avenue {
-                    AVENUE_CAPACITY
-                } else {
-                    ROAD_CAPACITY
+            TileKind::Road | TileKind::Avenue | TileKind::Bridge => {
+                let cap = match tile.kind {
+                    TileKind::Avenue => AVENUE_CAPACITY,
+                    TileKind::Bridge => BRIDGE_CAPACITY,
+                    _ => ROAD_CAPACITY,
                 };
                 tile.congestion = (((tile.traffic as u32) * 100) / cap).min(200) as u8;
                 if tile.traffic > 0 {

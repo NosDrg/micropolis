@@ -16,7 +16,7 @@ pub fn update_hydrology(world: &mut World) {
             t.water_depth > 0
                 || t.soil_moisture > 0
                 || t.kind == TileKind::HydroDam
-                || (t.kind == TileKind::Water && t.elevation > 0)
+                || (matches!(t.kind, TileKind::Water | TileKind::Bridge) && t.elevation > 0)
         })
     {
         return;
@@ -33,7 +33,7 @@ pub fn update_hydrology(world: &mut World) {
             }
             let idx = y * w + x;
             let t = world.tiles[idx];
-            if t.kind == TileKind::Water && t.elevation > 0 {
+            if matches!(t.kind, TileKind::Water | TileKind::Bridge) && t.elevation > 0 {
                 let has_lower = [
                     (x.wrapping_sub(1), y),
                     (x + 1, y),
@@ -53,7 +53,7 @@ pub fn update_hydrology(world: &mut World) {
     if world.rain_intensity > 0 {
         let rain = world.rain_intensity as u16;
         for tile in &mut world.tiles {
-            if tile.kind != TileKind::Water || tile.elevation > 0 {
+            if !matches!(tile.kind, TileKind::Water | TileKind::Bridge) || tile.elevation > 0 {
                 tile.water_depth = tile.water_depth.saturating_add(rain);
             }
         }
@@ -63,7 +63,7 @@ pub fn update_hydrology(world: &mut World) {
     let evap: u16 = if world.temperature >= 30 { 1 } else { 0 };
     for tile in &mut world.tiles {
         let (base_absorb, cap): (u16, u8) = match tile.kind {
-            TileKind::Water => {
+            TileKind::Water | TileKind::Bridge => {
                 if tile.elevation == 0 {
                     tile.water_depth = 0;
                 }
@@ -267,7 +267,7 @@ pub fn update_hydrology(world: &mut World) {
             let i = y * w + x;
             let kind = world.tiles[i].kind;
             let elev = world.tiles[i].elevation;
-            if kind == TileKind::Water {
+            if matches!(kind, TileKind::Water | TileKind::Bridge) {
                 let is_border = x == 0 || x == w - 1 || y == 0 || y == h - 1;
                 let is_sink = elev == 0
                     || (is_border

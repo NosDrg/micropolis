@@ -11,7 +11,7 @@
   - **Minimal Dependencies**: Only `serde`, `serde_json`, `rand`, and `rand_chacha`.
 
 ## Core Data Structures (`sim-core`)
-- `TileKind` (`#[default] Empty`): `Empty`, `Water`, `Road`, `Avenue`, `PowerLine`, `PowerPlant`, `HydroDam`, `WaterPump`, `ZoneR`, `ZoneC`, `ZoneI`, `Park`, `FireStation`, `School`.
+- `TileKind` (`#[default] Empty`): `Empty`, `Water`, `Road`, `Avenue`, `Bridge`, `PowerLine`, `PowerPlant`, `HydroDam`, `WaterPump`, `ZoneR`, `ZoneC`, `ZoneI`, `Park`, `FireStation`, `School`.
 - `Tile`: `kind: TileKind`, `elevation: u8`, `density: u8`, `powered: bool`, `watered: bool`, `pollution: u8`, `land_value: u8`, `traffic: u8`, `water_depth: u16`, `voltage: u8`, `water_pressure: u8`, `fire_intensity: u8`, `soil_moisture: u8` (`0..=100`), `congestion: u8` (`0..=200`), `hydro_output: u32`.
 - `Commuter`: `home: (usize, usize)`, `work: (usize, usize)`, `path: Vec<(usize, usize)>`, `delay: u8`.
 - `Season` (`#[default] Spring`): `Spring`, `Summer`, `Autumn`, `Winter`.
@@ -19,8 +19,8 @@
   - Fields (defaults in `World::new(w, h, seed)`): `width: usize`, `height: usize`, `tiles: Vec<Tile>`, `tick: u64` (`0`), `funds: i64` (`0`), `rng: ChaCha8Rng`, `commuters: Vec<Commuter>`, `rain_intensity: u8` (`0`), `wind: (i8, i8)` (`(0, 0)`), `dynamic_weather: bool` (`false`), `season: Season` (`Spring`), `temperature: i8` (`22`), `tax_rate: u8` (`7`, range `0..=20`), `debt: i64` (`0`, cap `MAX_DEBT = 10_000`), `happiness: u8` (`70`, range `0..=100`), `residents: u32` (`0`), `jobs: u32` (`0`), `employed: u32` (`0`), `unemployment_rate: u8` (`0`, range `0..=100`), `r_demand: i16` (`50`), `c_demand: i16` (`50`), `i_demand: i16` (`50`) (each clamped `-100..=100`), `avg_congestion: u8` (`0`, range `0..=200`).
   - Methods: `new`, `with_terrain`, `generate_terrain`, `index`, `get_tile`, `set_tile`, `set_elevation`, `set_wind` (clamps to `-1..=1`), `set_dynamic_weather`, `set_temperature`, `ignite` (flammable tiles only, capped at `100`), `step(&mut self, ticks: u32)`, `apply_command`, `to_json`, `from_json`.
 - `Command`:
-  - `Build { x, y, kind }` — sets `tile.kind` in-place (`HydroDam` requires `TileKind::Water` and costs `250` funds).
-  - `Bulldoze { x, y }` — resets tile to `Tile::default()` while preserving `elevation`.
+  - `Build { x, y, kind }` — sets `tile.kind` in-place (`HydroDam` requires `TileKind::Water` and costs `250` funds; `Bridge` requires `TileKind::Water` and costs `40` funds).
+  - `Bulldoze { x, y }` — resets tile to `Tile::default()` while preserving `elevation` (bulldozing `Bridge` restores `TileKind::Water` preserving `elevation` and `water_depth`).
   - `Step { ticks }` — advances simulation by `ticks`.
   - `SetTaxRate { rate }` — requires `rate <= 20`.
   - `IssueBond { amount }` — requires `amount > 0` and `debt + amount <= 10_000`; adds to `debt` and `funds`.
@@ -44,7 +44,7 @@ Each tick increments `tick += 1`, advances `rng` by one `u64`, and runs:
    - Adds `rain_intensity` to non-`Water` and elevated `Water` tiles; absorbs into `soil_moisture` up to saturation cap (`Park`: max `4`/tick, cap `45`; `Empty`: max `3`/tick, cap `30`; all other kinds: `0`; max absorption halved when `temperature <= 0°C`), plus evaporation (`+1` when `temperature >= 30°C`).
    - Double-buffered downhill flow using hydraulic head `H = elevation * 10 + water_depth`: sends `depth / 2` proportionally to lower orthogonal non-`HydroDam` neighbors (remainder to steepest).
    - **HydroDam Regulation**: blocks uncontrolled runoff (`DAM_RESERVOIR_CAP = 40`, `DAM_SPILLWAY_THRESHOLD = 30`, `DAM_BASE_RELEASE = 6`), releases controlled outflow from upstream (`elev >= dam_elev`) to downstream (`elev < dam_elev`) neighbors, and sets `hydro_output = ((release * dam_head) / 2).clamp(10, 120)` when `release > 0 && dam_head > 0` (else `0`).
-   - **Outflow Sink**: `Water` tiles at `elevation == 0` (or border `Water` tiles with no lower neighbor) drain to `water_depth = 0`; elevated interior `Water` tiles retain and route `water_depth`.
+   - **Outflow Sink**: `Water`/`Bridge` tiles at `elevation == 0` (or border `Water`/`Bridge` tiles with no lower neighbor) drain to `water_depth = 0`; elevated interior `Water`/`Bridge` tiles retain and route `water_depth` without blocking river flow.
    - Subsurface drying: tiles with `water_depth == 0 && soil_moisture > 0` reduce `soil_moisture` by `1`/tick (`2`/tick when `temperature >= 30°C`).
    - Flood thresholds: `ZONE_FLOOD_THRESHOLD = 10`, `ROAD_SLOW_THRESHOLD = 10` (`ROAD_FLOOD_PENALTY = 50`), `POWER_FLOOD_THRESHOLD = 15`, `ROAD_IMPASSABLE_THRESHOLD = 20`.
 3. **`systems::update_power`**:
@@ -53,7 +53,7 @@ Each tick increments `tick += 1`, advances `rng` by one `u64`, and runs:
    - Tile demand: `WaterPump = 5`, `FireStation`/`School = 4`, `ZoneR`/`ZoneC = 1 + 2 * density + hvac` (`hvac = 2` when `temperature >= 32°C` or `<= 5°C`), `ZoneI = 1 + 2 * density`. Effective load per tile: `demand * 100 / voltage`.
    - Tiered load shedding before tripping (`PLANT_CAPACITY = 100`): Tier 1 (`WaterPump`, `FireStation`, `School`), Tier 2 (`ZoneR`), Tier 3 (`ZoneC`, `ZoneI`). Sheds Tier 3 first, then Tier 2 (shed tiles end with `powered = false, voltage = 0` while staying conductive); only trips overloaded plants if still overloaded on Tier 1 alone.
 4. **`systems::update_water`**:
-   - Conductive kinds: `WaterPump`, `Road`, `Avenue`, `ZoneR`, `ZoneC`, `ZoneI`, `FireStation`, `School`.
+   - Conductive kinds: `WaterPump`, `Road`, `Avenue`, `Bridge`, `ZoneR`, `ZoneC`, `ZoneI`, `FireStation`, `School`.
    - Multi-source Dijkstra from `powered` `WaterPump`s orthogonally adjacent to `Water` (`PUMP_PRESSURE = 100`, `MIN_PRESSURE = 20`, `PUMP_CAPACITY = 60` tiles/pump).
    - Pressure drop per step: `FRICTION_DOWN = 1` downhill, `FRICTION_FLAT = 2` flat, `2 + 15 * delta_elev` (`UPHILL_PENALTY = 15`) uphill.
 5. **`fire::update_fire`**:
@@ -61,11 +61,11 @@ Each tick increments `tick += 1`, advances `rng` by one `u64`, and runs:
    - Flammable kinds: `ZoneR`, `ZoneC`, `ZoneI`, `PowerPlant`, `School`, plus `Park` during dry heatwaves (`temperature >= 30°C && soil_moisture < 10`); otherwise `Park`, `Road`, `FireStation`, etc. act as firebreaks.
    - Burning tiles: flood/rain (`water_depth >= 5` or `rain_intensity >= 3`) `-25`; `watered` `-10`; else `PowerPlant` or `density > 0` `+8` (cap 100); else `-15`.
    - Spread (`fire_intensity >= FIRE_SPREAD_THRESHOLD (30)` to orthogonal flammable neighbors with `water_depth < 5`): `delta = 8 + 4 * target.density + wind_mod (+14 downwind / -10 upwind / 0 cross) + temp_mod (+4 if >= 32°C & rain == 0, -4 if <= 5°C) - water_mod (12 if target.watered)`.
-   - Active `FireStation`s dispatch via bounded multi-source Dijkstra over drivable `Road`/`Avenue` tiles (`water_depth < 15`; `step_cost = (8 if Avenue else 10) + (if congestion > 50 { (congestion - 50) / 5 } else { 0 }) + (10 if water_depth >= 5 else 0)`): adjacent or `road_cost <= FAST_RESPONSE_COST (40)` applies `-FULL_SUPPRESSION (20)`, `41..=MAX_FIRE_TRAVEL_COST (80)` applies `-DELAYED_SUPPRESSION (10)`, unreachable applies `0`.
+   - Active `FireStation`s dispatch via bounded multi-source Dijkstra over drivable `Road`/`Avenue` (`water_depth < 15`) and `Bridge` (`water_depth < 30`, shallow flood penalty at `>= 20`) tiles (`step_cost = (8 if Avenue else 10) + (if congestion > 50 { (congestion - 50) / 5 } else { 0 }) + shallow_flood_penalty`): adjacent or `road_cost <= FAST_RESPONSE_COST (40)` applies `-FULL_SUPPRESSION (20)`, `41..=MAX_FIRE_TRAVEL_COST (80)` applies `-DELAYED_SUPPRESSION (10)`, unreachable applies `0`.
    - Every `FIRE_DAMAGE_INTERVAL = 5` ticks (`tick > 0`), `ZoneR/C/I` with `fire_intensity >= FIRE_DAMAGE_THRESHOLD (60)` lose `1` density.
 6. **`traffic::update_traffic`**:
    - Runs every `TRAFFIC_INTERVAL = 5` ticks (`tick > 0`); clears `traffic` and `commuters`.
-   - Drivable tiles: `Road` (`ROAD_CAPACITY = 20`, `BASE_COST_ROAD = 10`) and `Avenue` (`AVENUE_CAPACITY = 50`, `BASE_COST_AVENUE = 8`) with `water_depth < 15`.
+   - Drivable tiles: `Road` (`ROAD_CAPACITY = 20`, `BASE_COST_ROAD = 10`, `water_depth < 15`), `Avenue` (`AVENUE_CAPACITY = 50`, `BASE_COST_AVENUE = 8`, `water_depth < 15`), and `Bridge` (`BRIDGE_CAPACITY = 30`, `BASE_COST_BRIDGE = 10`, `water_depth < 30`).
    - For each `ZoneR` (`density > 0`), routes to nearest reachable `ZoneC`/`ZoneI` (by Manhattan distance, tie-broken by `y`, `x`) via congestion-weighted A* (`step_cost = base + (if congestion > 50 { (congestion - 50) / 5 } else { 0 }) + (50 if water_depth >= 10 else 0)`, admissible heuristic `manhattan * BASE_COST_AVENUE`).
    - Spawns `density` commuters along the path, incrementing `traffic` (saturating at `255`), sets each commuter's `delay` to the count of path tiles with `traffic > CONGESTION_THRESHOLD (10)`, computes `tile.congestion = (traffic * 100 / capacity).min(200)` for `Road`/`Avenue` (`0` otherwise), and sets `world.avg_congestion` to the integer average across active (`traffic > 0`) road/avenue tiles.
 7. **`systems::update_environment`**:
@@ -85,7 +85,7 @@ Each tick increments `tick += 1`, advances `rng` by one `u64`, and runs:
      - Otherwise grow (`density += 1`, max `MAX_DENSITY = 5`) if matching demand (`r_demand` / `c_demand` / `i_demand`) `> 0` (plus `happiness >= 35` for `ZoneR`), adjacent to `Road`, and `fire_intensity == 0`, with chance `((land_value / 2) + rci_bonus - traffic_penalty).clamp(5, 95)%` (`rci_bonus = 30` when RCI balanced else `10`; `traffic_penalty = 25` for `ZoneR` if max adjacent road `traffic > 15`).
    - Every `ECONOMY_INTERVAL = 10` ticks (`tick > 0`):
      - `tax_income = (sum((density + 1) * 5) * tax_rate) / 7`.
-     - Upkeep: `Road`/`Park` = 1, `Avenue`/`HydroDam` = 2, `School` = 4, `FireStation` = 5, `WaterPump` = 10, `PowerPlant` = 15.
+     - Upkeep: `Road`/`Park` = 1, `Avenue`/`HydroDam` = 2, `Bridge` = 3, `School` = 4, `FireStation` = 5, `WaterPump` = 10, `PowerPlant` = 15.
      - Interest: if `debt > 0`, `(debt / 100).max(1)` (1%, min 1). `funds += tax_income - upkeep - interest`.
      - **School Coverage**: each active `School` distributes `SCHOOL_CAPACITY = 80` seats deterministically (by tile index order) to `ZoneR` tiles within Manhattan radius `SCHOOL_RADIUS = 5`, yielding `educated_residents` (capped at `residents`).
      - **Population-Weighted Happiness**: if `residents == 0`, `(70 + (7 - tax_rate) * 3).clamp(0, 100)`; otherwise weighted across `ZoneR` residents (`powered_pct`, `watered_pct`, `safe_pct` where `fire_intensity == 0 && water_depth < 10`, `edu_pct`, `avg_lv`, `avg_pol`): `(40 + (powered_pct * 15) / 100 + (watered_pct * 15) / 100 + (safe_pct * 15) / 100 + (edu_pct * 10) / 100 + (7 - tax_rate) * 3 - unemployment_rate / 3 - congestion_penalty + (avg_lv - 50) / 5 - avg_pol / 5).clamp(0, 100)`, where `congestion_penalty = ((avg_congestion - 60) / 10).min(10)` when `avg_congestion > 60`.
