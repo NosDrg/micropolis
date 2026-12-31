@@ -136,9 +136,20 @@ impl PartialOrd for VoltageNode {
 }
 
 pub fn update_power(world: &mut World) {
-    for tile in &mut world.tiles {
-        tile.powered = false;
-        tile.voltage = 0;
+    if !world.scratch.power_dirty_initialized {
+        for tile in &mut world.tiles {
+            tile.powered = false;
+            tile.voltage = 0;
+        }
+        world.scratch.dirty_power_tiles.clear();
+        world.scratch.power_dirty_initialized = true;
+    } else {
+        let mut dirty = std::mem::take(&mut world.scratch.dirty_power_tiles);
+        for idx in dirty.drain(..) {
+            world.tiles[idx].powered = false;
+            world.tiles[idx].voltage = 0;
+        }
+        world.scratch.dirty_power_tiles = dirty;
     }
     for b in &mut world.buildings {
         b.powered = false;
@@ -146,17 +157,28 @@ pub fn update_power(world: &mut World) {
 
     let (w, h) = (world.width, world.height);
     let n = w * h;
-    let mut comp_visited = std::mem::take(&mut world.scratch.comp_visited);
-    comp_visited.clear();
-    comp_visited.resize(n, false);
+    let mut power_seen = std::mem::take(&mut world.scratch.power_seen);
+    if power_seen.len() != n {
+        power_seen.resize(n, 0);
+    }
+    world.scratch.power_stamp = world.scratch.power_stamp.wrapping_add(1);
+    if world.scratch.power_stamp == 0 {
+        power_seen.fill(0);
+        world.scratch.power_stamp = 1;
+    }
+    let stamp = world.scratch.power_stamp;
+
     let mut best_voltage = std::mem::take(&mut world.scratch.best_voltage);
-    best_voltage.clear();
-    best_voltage.resize(n, 0);
+    if best_voltage.len() != n {
+        best_voltage.resize(n, 0);
+    }
     let mut source_plant = std::mem::take(&mut world.scratch.source_plant);
-    source_plant.clear();
-    source_plant.resize(n, None);
+    if source_plant.len() != n {
+        source_plant.resize(n, None);
+    }
     let mut comp_tiles = std::mem::take(&mut world.scratch.comp_tiles);
     let mut queue = std::mem::take(&mut world.scratch.queue);
+    let mut dirty_power_tiles = std::mem::take(&mut world.scratch.dirty_power_tiles);
 
     // Map building_id -> index in world.buildings for O(1) lookup
     let max_id = world.buildings.iter().map(|b| b.id).max().unwrap_or(0) as usize;
@@ -166,24 +188,32 @@ pub fn update_power(world: &mut World) {
     }
 
     let mut plant_active = vec![false; world.buildings.len()];
+    let mut active_sources: Vec<usize> = Vec::new();
     for (i, b) in world.buildings.iter().enumerate() {
         if b.kind == TileKind::PowerPlant {
-            plant_active[i] =
-                is_building_unflooded_and_unburned(world, b, crate::hydrology::POWER_FLOOD_THRESHOLD);
+            if is_building_unflooded_and_unburned(world, b, crate::hydrology::POWER_FLOOD_THRESHOLD)
+            {
+                plant_active[i] = true;
+                active_sources.push(i);
+            }
         } else if b.kind == TileKind::HydroDam {
-            plant_active[i] = b.hydro_output > 0
-                && is_building_unflooded_and_unburned(world, b, u16::MAX);
+            if b.hydro_output > 0 && is_building_unflooded_and_unburned(world, b, u16::MAX) {
+                plant_active[i] = true;
+                active_sources.push(i);
+            }
         }
     }
 
-    for start in 0..n {
-        if comp_visited[start] || !is_power_conductive(world.tiles[start].kind) {
+    for &src_bidx in &active_sources {
+        let src_b = &world.buildings[src_bidx];
+        let start = src_b.y * w + src_b.x;
+        if power_seen[start] == stamp {
             continue;
         }
 
         comp_tiles.clear();
         queue.clear();
-        comp_visited[start] = true;
+        power_seen[start] = stamp;
         queue.push_back(start);
 
         let mut comp_buildings: Vec<usize> = Vec::new();
@@ -203,8 +233,8 @@ pub fn update_power(world: &mut World) {
             let (x, y) = (idx % w, idx / w);
             for (nx, ny) in neighbors(w, h, x, y) {
                 let ni = ny * w + nx;
-                if !comp_visited[ni] && is_power_conductive(world.tiles[ni].kind) {
-                    comp_visited[ni] = true;
+                if power_seen[ni] != stamp && is_power_conductive(world.tiles[ni].kind) {
+                    power_seen[ni] = stamp;
                     queue.push_back(ni);
                 }
             }
@@ -345,6 +375,9 @@ pub fn update_power(world: &mut World) {
                         let v = best_voltage[idx];
                         world.tiles[idx].voltage = v;
                         world.tiles[idx].powered = v >= MIN_VOLTAGE;
+                        if v > 0 {
+                            dirty_power_tiles.push(idx);
+                        }
                     }
                 }
                 for &bidx in &comp_buildings {
@@ -386,11 +419,12 @@ pub fn update_power(world: &mut World) {
         }
     }
 
-    world.scratch.comp_visited = comp_visited;
+    world.scratch.power_seen = power_seen;
     world.scratch.best_voltage = best_voltage;
     world.scratch.source_plant = source_plant;
     world.scratch.comp_tiles = comp_tiles;
     world.scratch.queue = queue;
+    world.scratch.dirty_power_tiles = dirty_power_tiles;
 }
 
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -416,15 +450,27 @@ impl PartialOrd for PressureNode {
 }
 
 pub fn update_water(world: &mut World) {
-    for tile in &mut world.tiles {
-        tile.watered = false;
-        tile.water_pressure = 0;
+    if !world.scratch.water_dirty_initialized {
+        for tile in &mut world.tiles {
+            tile.watered = false;
+            tile.water_pressure = 0;
+        }
+        world.scratch.dirty_water_tiles.clear();
+        world.scratch.water_dirty_initialized = true;
+    } else {
+        let mut dirty = std::mem::take(&mut world.scratch.dirty_water_tiles);
+        for idx in dirty.drain(..) {
+            world.tiles[idx].watered = false;
+            world.tiles[idx].water_pressure = 0;
+        }
+        world.scratch.dirty_water_tiles = dirty;
     }
     for b in &mut world.buildings {
         b.watered = false;
     }
 
     let (w, h) = (world.width, world.height);
+    let n = w * h;
     let mut active_pumps = std::mem::take(&mut world.scratch.active_pumps);
     active_pumps.clear();
 
@@ -454,9 +500,18 @@ pub fn update_water(world: &mut World) {
         return;
     }
 
-    let mut finalized = std::mem::take(&mut world.scratch.finalized);
-    finalized.clear();
-    finalized.resize(w * h, false);
+    let mut water_seen = std::mem::take(&mut world.scratch.water_seen);
+    if water_seen.len() != n {
+        water_seen.resize(n, 0);
+    }
+    world.scratch.water_stamp = world.scratch.water_stamp.wrapping_add(1);
+    if world.scratch.water_stamp == 0 {
+        water_seen.fill(0);
+        world.scratch.water_stamp = 1;
+    }
+    let stamp = world.scratch.water_stamp;
+    let mut dirty_water_tiles = std::mem::take(&mut world.scratch.dirty_water_tiles);
+
     let mut served = vec![0usize; active_pumps.len()];
     let mut open = BinaryHeap::new();
 
@@ -480,10 +535,11 @@ pub fn update_water(world: &mut World) {
         pump_slot,
     }) = open.pop()
     {
-        if finalized[tile_idx] || served[pump_slot] >= PUMP_CAPACITY {
+        if water_seen[tile_idx] == stamp || served[pump_slot] >= PUMP_CAPACITY {
             continue;
         }
-        finalized[tile_idx] = true;
+        water_seen[tile_idx] = stamp;
+        dirty_water_tiles.push(tile_idx);
         served[pump_slot] += 1;
         world.tiles[tile_idx].water_pressure = pressure;
         world.tiles[tile_idx].watered = pressure >= MIN_PRESSURE;
@@ -497,7 +553,7 @@ pub fn update_water(world: &mut World) {
         let (x, y) = (tile_idx % w, tile_idx / w);
         for (nx, ny) in neighbors(w, h, x, y) {
             let ni = ny * w + nx;
-            if finalized[ni] || !is_water_conductive(world.tiles[ni].kind) {
+            if water_seen[ni] == stamp || !is_water_conductive(world.tiles[ni].kind) {
                 continue;
             }
             let drop = if u_bid.is_some() && u_bid == world.tiles[ni].building_id {
@@ -538,13 +594,19 @@ pub fn update_water(world: &mut World) {
         b.watered = max_p >= req;
         for dy in 0..(b.h as usize) {
             for dx in 0..(b.w as usize) {
-                world.tiles[(b.y + dy) * w + (b.x + dx)].watered = b.watered;
+                let ti = (b.y + dy) * w + (b.x + dx);
+                world.tiles[ti].watered = b.watered;
+                if b.watered && water_seen[ti] != stamp {
+                    water_seen[ti] = stamp;
+                    dirty_water_tiles.push(ti);
+                }
             }
         }
     }
 
     world.scratch.active_pumps = active_pumps;
-    world.scratch.finalized = finalized;
+    world.scratch.water_seen = water_seen;
+    world.scratch.dirty_water_tiles = dirty_water_tiles;
 }
 
 pub fn update_environment(world: &mut World) {

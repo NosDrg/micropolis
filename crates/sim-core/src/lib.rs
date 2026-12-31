@@ -772,4 +772,189 @@ mod tests {
             assert_eq!(a.congestion, b.congestion);
         }
     }
+
+    #[test]
+    fn dirty_power_and_water_clear_immediately_on_bulldoze() {
+        let mut w = World::new(48, 32, 301);
+        w.funds = 1_000_000;
+        // Place Water strip along y=0 for WaterPump
+        for x in 0..48 {
+            w.set_tile(
+                x,
+                0,
+                Tile {
+                    kind: TileKind::Water,
+                    ..Tile::default()
+                },
+            )
+            .unwrap();
+        }
+        // WaterPump (6x6) at (0, 1) adjacent to Water at y=0
+        w.apply_command(Command::Build {
+            x: 0,
+            y: 1,
+            w: 6,
+            h: 6,
+            floors: 1,
+            kind: TileKind::WaterPump,
+        })
+        .unwrap();
+        // PowerPlant (12x12) at (6, 1) touching WaterPump
+        w.apply_command(Command::Build {
+            x: 6,
+            y: 1,
+            w: 12,
+            h: 12,
+            floors: 1,
+            kind: TileKind::PowerPlant,
+        })
+        .unwrap();
+        // ZoneR (6x6) at (18, 1) touching PowerPlant (powered) and Road (watered)
+        w.apply_command(Command::Build {
+            x: 18,
+            y: 1,
+            w: 6,
+            h: 6,
+            floors: 2,
+            kind: TileKind::ZoneR,
+        })
+        .unwrap();
+        // Road connecting WaterPump (0..4, 7..13) to ZoneR (18..22, 7..13)
+        w.apply_command(Command::Build {
+            x: 0,
+            y: 7,
+            w: 4,
+            h: 6,
+            floors: 1,
+            kind: TileKind::Road,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 18,
+            y: 7,
+            w: 4,
+            h: 6,
+            floors: 1,
+            kind: TileKind::Road,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 0,
+            y: 13,
+            w: 24,
+            h: 4,
+            floors: 1,
+            kind: TileKind::Road,
+        })
+        .unwrap();
+
+        w.step(1);
+        assert!(w.get_tile(18, 1).unwrap().voltage > 0);
+        assert!(w.get_tile(18, 1).unwrap().powered);
+        assert!(w.get_tile(18, 1).unwrap().water_pressure > 0);
+        assert!(w.get_tile(18, 1).unwrap().watered);
+
+        // Bulldoze WaterPump -> water_pressure and watered must clear to 0/false next tick
+        w.apply_command(Command::Bulldoze { x: 0, y: 1 }).unwrap();
+        w.step(1);
+        assert_eq!(w.get_tile(18, 1).unwrap().water_pressure, 0);
+        assert!(!w.get_tile(18, 1).unwrap().watered);
+        assert!(w.tiles.iter().all(|t| t.water_pressure == 0 && !t.watered));
+        // Power should still be active
+        assert!(w.get_tile(18, 1).unwrap().voltage > 0);
+
+        // Bulldoze PowerPlant -> voltage and powered must clear to 0/false next tick
+        w.apply_command(Command::Bulldoze { x: 6, y: 1 }).unwrap();
+        w.step(1);
+        assert_eq!(w.get_tile(18, 1).unwrap().voltage, 0);
+        assert!(!w.get_tile(18, 1).unwrap().powered);
+        assert!(w.tiles.iter().all(|t| t.voltage == 0 && !t.powered));
+    }
+
+    #[test]
+    fn power_and_water_save_load_mid_run_determinism() {
+        let mut orig = World::new(48, 32, 302);
+        orig.funds = 1_000_000;
+        for x in 0..48 {
+            orig.set_tile(
+                x,
+                0,
+                Tile {
+                    kind: TileKind::Water,
+                    ..Tile::default()
+                },
+            )
+            .unwrap();
+        }
+        orig.apply_command(Command::Build {
+            x: 0,
+            y: 1,
+            w: 6,
+            h: 6,
+            floors: 1,
+            kind: TileKind::WaterPump,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 6,
+            y: 1,
+            w: 12,
+            h: 12,
+            floors: 1,
+            kind: TileKind::PowerPlant,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 18,
+            y: 1,
+            w: 6,
+            h: 6,
+            floors: 2,
+            kind: TileKind::ZoneR,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 0,
+            y: 7,
+            w: 4,
+            h: 6,
+            floors: 1,
+            kind: TileKind::Road,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 18,
+            y: 7,
+            w: 4,
+            h: 6,
+            floors: 1,
+            kind: TileKind::Road,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 0,
+            y: 13,
+            w: 24,
+            h: 4,
+            floors: 1,
+            kind: TileKind::Road,
+        })
+        .unwrap();
+
+        orig.step(10);
+        let saved = orig.to_json().unwrap();
+        let mut reloaded = World::from_json(&saved).unwrap();
+
+        orig.step(15);
+        reloaded.step(15);
+
+        assert_eq!(orig.funds, reloaded.funds);
+        assert_eq!(orig.residents, reloaded.residents);
+        for (a, b) in orig.tiles.iter().zip(reloaded.tiles.iter()) {
+            assert_eq!(a.voltage, b.voltage);
+            assert_eq!(a.powered, b.powered);
+            assert_eq!(a.water_pressure, b.water_pressure);
+            assert_eq!(a.watered, b.watered);
+        }
+    }
 }
