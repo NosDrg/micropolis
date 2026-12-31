@@ -1,183 +1,146 @@
-//! Headless release benchmark for sim-core.
+//! Headless release benchmark for sim-core (v3 multi-tile footprints on 256x256 and 1024x1024).
 //!
-//! Run: `cargo run --release -p sim-core --example bench_headless [-- --ticks <u64>]`
+//! Run: `cargo run --release -p sim-core --example bench_headless`
 
 use std::time::Instant;
 
 use sim_core::{Command, TileKind, World};
 
-fn is_water(w: &World, x: usize, y: usize) -> bool {
-    matches!(
-        w.get_tile(x, y).map(|t| t.kind),
-        Some(TileKind::Water) | Some(TileKind::HydroDam) | Some(TileKind::Bridge)
-    )
-}
-
-fn adjacent_to_water(w: &World, x: usize, y: usize) -> bool {
-    [
-        (x.wrapping_sub(1), y),
-        (x + 1, y),
-        (x, y.wrapping_sub(1)),
-        (x, y + 1),
-    ]
-    .into_iter()
-    .any(|(nx, ny)| nx < w.width && ny < w.height && is_water(w, nx, ny))
-}
-
-/// Deterministically seeds an active city on procedural terrain.
 pub fn seed_benchmark_city(width: usize, height: usize, seed: u64) -> World {
     let mut w = World::with_terrain(width, height, seed);
-    w.funds = 50_000;
+    w.funds = 5_000_000;
 
-    // Grade buildable land to a gentle plateau (elevation <= 2) so pumped water pressure
-    // can reach the whole city without exceeding the uphill friction cutoff.
-    for y in 0..height {
-        for x in 0..width {
-            let t = *w.get_tile(x, y).unwrap();
-            if t.kind != TileKind::Water && t.elevation > 2 {
-                w.set_elevation(x, y, 2).unwrap();
-            }
-        }
-    }
-
-    let build = |w: &mut World, x: usize, y: usize, kind: TileKind| {
-        w.apply_command(Command::Build { x, y, kind })
-            .expect("benchmark placement must succeed");
+    // Place a clean v3 city district in the northern/southern buildable bands away from the river
+    let try_build = |w: &mut World, x: usize, y: usize, bw: u16, bh: u16, floors: u8, kind: TileKind| {
+        let _ = w.apply_command(Command::Build {
+            x,
+            y,
+            w: bw,
+            h: bh,
+            floors,
+            kind,
+        });
     };
 
-    // River infrastructure: one HydroDam on the first elevated river tile, Bridges on every
-    // river tile lying on a road row (y % 6 == 0) so the road grid crosses the river.
-    let mut dam_placed = false;
-    for x in 0..width {
-        for y in 0..height {
-            let t = *w.get_tile(x, y).unwrap();
-            if t.kind != TileKind::Water {
-                continue;
+    // Find a river-adjacent tile for a WaterPump (6x6)
+    let mut pump_placed = false;
+    for y in 0..height.saturating_sub(8) {
+        for x in 0..width.saturating_sub(8) {
+            if w.get_tile(x, y).is_some_and(|t| t.kind == TileKind::Empty)
+                && y + 6 < height
+                && w.get_tile(x, y + 6)
+                    .is_some_and(|t| t.kind == TileKind::Water)
+            {
+                try_build(&mut w, x, y, 6, 6, 1, TileKind::WaterPump);
+                if w.get_tile(x, y).is_some_and(|t| t.kind == TileKind::WaterPump) {
+                    pump_placed = true;
+                    break;
+                }
             }
-            if y % 6 == 0 {
-                build(&mut w, x, y, TileKind::Bridge);
-            } else if !dam_placed && t.elevation > 0 && x > 2 && x + 3 < width {
-                build(&mut w, x, y, TileKind::HydroDam);
-                dam_placed = true;
-            }
+        }
+        if pump_placed {
+            break;
         }
     }
 
-    // Land use grid: road rows every 6 tiles (Avenue every 12), zone blocks between.
-    let mut pump_counter = 0usize;
-    for y in 0..height {
-        for x in 0..width {
-            if is_water(&w, x, y) {
-                continue;
-            }
-            let kind = if y % 6 == 0 {
-                if y % 12 == 0 { TileKind::Avenue } else { TileKind::Road }
-            } else if adjacent_to_water(&w, x, y) {
-                pump_counter += 1;
-                match pump_counter % 4 {
-                    1 => TileKind::WaterPump,
-                    2 => TileKind::PowerPlant,
-                    3 => TileKind::Park,
-                    _ => TileKind::ZoneC,
-                }
-            } else {
-                let (bx, by) = (x % 12, y % 6);
-                match (bx, by) {
-                    (0, 3) => TileKind::PowerPlant,
-                    (6, 3) => TileKind::PowerPlant,
-                    (3, 1) if (x / 12 + y / 6) % 3 == 0 => TileKind::School,
-                    (9, 1) if (x / 12 + y / 6) % 3 == 1 => TileKind::FireStation,
-                    (5, _) | (11, _) => TileKind::Road,
-                    _ => match (x / 12 + y / 6) % 4 {
-                        0 | 1 => TileKind::ZoneR,
-                        2 => TileKind::ZoneC,
-                        _ => TileKind::ZoneI,
-                    },
-                }
-            };
-            build(&mut w, x, y, kind);
-        }
+    // Core utility & civic district near (8, 8)
+    try_build(&mut w, 8, 8, 12, 12, 1, TileKind::PowerPlant);
+    try_build(&mut w, 22, 8, 4, 4, 1, TileKind::WaterTower);
+    try_build(&mut w, 28, 8, 8, 8, 2, TileKind::School);
+    try_build(&mut w, 38, 8, 8, 8, 2, TileKind::FireStation);
+    try_build(&mut w, 48, 8, 8, 8, 1, TileKind::Park);
+    try_build(&mut w, 20, 8, 1, 1, 1, TileKind::FireHydrant);
+
+    // East-west Highway & Avenue corridors
+    let corridor_len = (width.saturating_sub(16)).min(240) as u16;
+    if corridor_len >= 48 {
+        try_build(&mut w, 8, 22, corridor_len, 12, 1, TileKind::Highway);
+        try_build(&mut w, 8, 50, corridor_len, 8, 1, TileKind::Avenue);
+        try_build(&mut w, 8, 72, corridor_len, 4, 1, TileKind::Road);
     }
+
+    // ZoneR / ZoneC / ZoneI clusters along the corridors
+    let mut x = 8usize;
+    let mut idx = 0usize;
+    while x + 16 < width.min(248) {
+        let kind = match idx % 4 {
+            0 | 1 => TileKind::ZoneR,
+            2 => TileKind::ZoneC,
+            _ => TileKind::ZoneI,
+        };
+        let floors = match kind {
+            TileKind::ZoneR => 4,
+            TileKind::ZoneC => 3,
+            _ => 2,
+        };
+        try_build(&mut w, x, 36, 12, 12, floors, kind);
+        try_build(&mut w, x, 60, 10, 10, floors, kind);
+        if idx % 3 == 0 {
+            try_build(&mut w, x + 12, 36, 1, 1, 1, TileKind::FireHydrant);
+        }
+        x += 16;
+        idx += 1;
+    }
+
     w
 }
 
 struct BenchResult {
-    name: String,
-    warmup: u64,
+    map: String,
+    buildings: usize,
     ticks: u64,
     total_ms: f64,
     ms_per_tick: f64,
     ticks_per_sec: f64,
     residents: u32,
-    jobs: u32,
     funds: i64,
     avg_congestion: u8,
 }
 
-fn run_scenario(size: usize, seed: u64, warmup: u64, ticks: u64) -> BenchResult {
+fn run_scenario(size: usize, seed: u64, warmup: u32, ticks: u32) -> BenchResult {
     let mut w = seed_benchmark_city(size, size, seed);
-    for _ in 0..warmup {
-        w.step(1);
-    }
+    w.step(warmup);
+
     let start = Instant::now();
-    for _ in 0..ticks {
-        w.step(1);
-    }
+    w.step(ticks);
     let elapsed = start.elapsed();
+
     let total_ms = elapsed.as_secs_f64() * 1000.0;
+    let ticks_u64 = ticks as u64;
     BenchResult {
-        name: format!("{size}x{size}"),
-        warmup,
-        ticks,
+        map: format!("{size}x{size}"),
+        buildings: w.buildings.len(),
+        ticks: ticks_u64,
         total_ms,
-        ms_per_tick: total_ms / ticks.max(1) as f64,
-        ticks_per_sec: ticks as f64 / elapsed.as_secs_f64().max(1e-9),
+        ms_per_tick: total_ms / (ticks_u64.max(1) as f64),
+        ticks_per_sec: (ticks_u64 as f64) / elapsed.as_secs_f64().max(1e-9),
         residents: w.residents,
-        jobs: w.jobs,
         funds: w.funds,
         avg_congestion: w.avg_congestion,
     }
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let mut override_ticks: Option<u64> = None;
-    let mut i = 1;
-    while i < args.len() {
-        if args[i] == "--ticks" {
-            let v = args
-                .get(i + 1)
-                .and_then(|s| s.parse::<u64>().ok())
-                .expect("--ticks requires a u64 value");
-            override_ticks = Some(v);
-            i += 2;
-        } else {
-            eprintln!("unknown argument: {}", args[i]);
-            std::process::exit(2);
-        }
-    }
-
-    let scenarios = [(32usize, 1000u64), (64usize, 500u64)];
+    let scenarios = [(256usize, 50u32, 300u32), (1024usize, 20u32, 100u32)];
     let results: Vec<BenchResult> = scenarios
         .iter()
-        .map(|&(size, ticks)| run_scenario(size, 42, 100, override_ticks.unwrap_or(ticks)))
+        .map(|&(size, warmup, ticks)| run_scenario(size, 42, warmup, ticks))
         .collect();
 
     println!(
-        "{:<8} {:>7} {:>7} {:>11} {:>10} {:>12} {:>10} {:>7} {:>9} {:>8}",
-        "map", "warmup", "ticks", "total_ms", "ms/tick", "ticks/sec", "residents", "jobs", "funds", "avg_cong"
+        "{:<10} {:>9} {:>6} {:>11} {:>9} {:>10} {:>10} {:>10} {:>13}",
+        "Map", "Buildings", "Ticks", "Total (ms)", "ms/tick", "ticks/sec", "Residents", "Funds", "AvgCongestion"
     );
     for r in &results {
         println!(
-            "{:<8} {:>7} {:>7} {:>11.2} {:>10.4} {:>12.1} {:>10} {:>7} {:>9} {:>8}",
-            r.name,
-            r.warmup,
+            "{:<10} {:>9} {:>6} {:>11.2} {:>9.3} {:>10.1} {:>10} {:>10} {:>13}",
+            r.map,
+            r.buildings,
             r.ticks,
             r.total_ms,
             r.ms_per_tick,
             r.ticks_per_sec,
             r.residents,
-            r.jobs,
             r.funds,
             r.avg_congestion
         );

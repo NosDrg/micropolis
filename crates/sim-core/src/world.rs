@@ -1,15 +1,39 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 
+use crate::building::Building;
 use crate::tile::Tile;
-use crate::traffic::Commuter;
+use crate::traffic::{CachedRoute, Commuter};
 use crate::weather::Season;
 
 pub const MAX_DEBT: i64 = 10_000;
-pub const SAVE_VERSION: u32 = 2;
+pub const SAVE_VERSION: u32 = 3;
+pub const CHUNK_SIZE: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoarseGrid {
+    pub width: usize,
+    pub height: usize,
+    pub pollution: Vec<u8>,
+    pub land_value: Vec<u8>,
+}
+
+impl CoarseGrid {
+    pub fn new(world_w: usize, world_h: usize) -> Self {
+        let width = world_w.div_ceil(CHUNK_SIZE).max(1);
+        let height = world_h.div_ceil(CHUNK_SIZE).max(1);
+        let n = width * height;
+        Self {
+            width,
+            height,
+            pollution: vec![0; n],
+            land_value: vec![crate::systems::BASE_LAND_VALUE; n],
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 pub struct SaveFile<T> {
@@ -29,18 +53,22 @@ pub(crate) struct ScratchBuffers {
     pub best_voltage: Vec<u8>,
     pub source_plant: Vec<Option<usize>>,
     pub comp_tiles: Vec<usize>,
-    pub plants: Vec<usize>,
     pub queue: VecDeque<usize>,
     pub finalized: Vec<bool>,
     pub active_pumps: Vec<usize>,
-    pub min_water_dist: Vec<u8>,
-    pub park_bonus: Vec<i32>,
-    pub school_bonus: Vec<i32>,
+    pub coarse_emit: Vec<u32>,
+    pub coarse_water_dist: Vec<u8>,
+    pub coarse_park_bonus: Vec<i32>,
+    pub coarse_school_bonus: Vec<i32>,
+    pub next_active_chunks: Vec<bool>,
     pub astar_stamp: u32,
     pub astar_seen: Vec<u32>,
     pub astar_g: Vec<u32>,
     pub astar_came_from: Vec<Option<(usize, usize)>>,
-    pub astar_is_goal: Vec<u32>,
+    pub route_cache: BTreeMap<u32, CachedRoute>,
+    pub dirty_traffic_tiles: Vec<usize>,
+    pub traffic_dirty_stamp: u32,
+    pub traffic_dirty_seen: Vec<u32>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -48,6 +76,12 @@ pub struct World {
     pub width: usize,
     pub height: usize,
     pub tiles: Vec<Tile>,
+    pub coarse: CoarseGrid,
+    pub active_hydro_chunks: Vec<bool>,
+    pub active_fire_chunks: Vec<bool>,
+    pub buildings: Vec<Building>,
+    pub(crate) next_building_id: u32,
+    pub road_version: u64,
     pub tick: u64,
     pub funds: i64,
     pub rng: ChaCha8Rng,
@@ -74,10 +108,18 @@ pub struct World {
 
 impl World {
     pub fn new(w: usize, h: usize, seed: u64) -> Self {
+        let coarse = CoarseGrid::new(w, h);
+        let cn = coarse.width * coarse.height;
         Self {
             width: w,
             height: h,
             tiles: vec![Tile::default(); w * h],
+            coarse,
+            active_hydro_chunks: vec![false; cn],
+            active_fire_chunks: vec![false; cn],
+            buildings: Vec::new(),
+            next_building_id: 1,
+            road_version: 0,
             tick: 0,
             funds: 0,
             rng: ChaCha8Rng::seed_from_u64(seed),
@@ -117,6 +159,37 @@ impl World {
         (x < self.width && y < self.height).then(|| y * self.width + x)
     }
 
+    #[inline]
+    pub fn coarse_idx(&self, x: usize, y: usize) -> usize {
+        (y / CHUNK_SIZE) * self.coarse.width + (x / CHUNK_SIZE)
+    }
+
+    #[inline]
+    pub fn pollution_at(&self, x: usize, y: usize) -> u8 {
+        self.coarse.pollution[self.coarse_idx(x, y)]
+    }
+
+    #[inline]
+    pub fn land_value_at(&self, x: usize, y: usize) -> u8 {
+        self.coarse.land_value[self.coarse_idx(x, y)]
+    }
+
+    #[inline]
+    pub fn mark_hydro_chunk_active(&mut self, x: usize, y: usize) {
+        if x < self.width && y < self.height {
+            let ci = self.coarse_idx(x, y);
+            self.active_hydro_chunks[ci] = true;
+        }
+    }
+
+    #[inline]
+    pub fn mark_fire_chunk_active(&mut self, x: usize, y: usize) {
+        if x < self.width && y < self.height {
+            let ci = self.coarse_idx(x, y);
+            self.active_fire_chunks[ci] = true;
+        }
+    }
+
     pub fn get_tile(&self, x: usize, y: usize) -> Option<&Tile> {
         self.index(x, y).map(|i| &self.tiles[i])
     }
@@ -126,7 +199,21 @@ impl World {
             .index(x, y)
             .ok_or_else(|| format!("out of bounds: ({x}, {y})"))?;
         self.tiles[i] = tile;
+        if tile.water_depth > 0 || tile.soil_moisture > 0 {
+            self.mark_hydro_chunk_active(x, y);
+        }
+        if tile.fire_intensity > 0 {
+            self.mark_fire_chunk_active(x, y);
+        }
         Ok(())
+    }
+
+    pub fn get_building(&self, id: u32) -> Option<&Building> {
+        self.buildings.iter().find(|b| b.id == id)
+    }
+
+    pub fn get_building_mut(&mut self, id: u32) -> Option<&mut Building> {
+        self.buildings.iter_mut().find(|b| b.id == id)
     }
 
     pub fn set_elevation(&mut self, x: usize, y: usize, elev: u8) -> Result<(), String> {
@@ -155,6 +242,9 @@ impl World {
             .ok_or_else(|| format!("out of bounds: ({x}, {y})"))?;
         if crate::fire::is_tile_flammable(&self.tiles[i], self.temperature) {
             self.tiles[i].fire_intensity = intensity.min(100);
+            if intensity > 0 {
+                self.mark_fire_chunk_active(x, y);
+            }
         }
         Ok(())
     }
@@ -182,6 +272,52 @@ impl World {
         serde_json::to_string(&save).map_err(|e| e.to_string())
     }
 
+    pub fn validate_invariants(&self) -> Result<(), String> {
+        if self.tiles.len() != self.width.saturating_mul(self.height) {
+            return Err(format!(
+                "tiles length {} does not match {}x{}",
+                self.tiles.len(),
+                self.width,
+                self.height
+            ));
+        }
+        let exp_cw = self.width.div_ceil(CHUNK_SIZE).max(1);
+        let exp_ch = self.height.div_ceil(CHUNK_SIZE).max(1);
+        let exp_cn = exp_cw * exp_ch;
+        if self.coarse.width != exp_cw
+            || self.coarse.height != exp_ch
+            || self.coarse.pollution.len() != exp_cn
+            || self.coarse.land_value.len() != exp_cn
+        {
+            return Err(format!(
+                "invalid coarse_grid dimensions: {}x{} (expected {}x{})",
+                self.coarse.width, self.coarse.height, exp_cw, exp_ch
+            ));
+        }
+        if self.tax_rate > 20 {
+            return Err(format!("invalid tax_rate: {}", self.tax_rate));
+        }
+        if self.wind.0.abs() > 1 || self.wind.1.abs() > 1 {
+            return Err(format!("invalid wind: {:?}", self.wind));
+        }
+        // Validate building_id referential integrity
+        let max_id = self.buildings.iter().map(|b| b.id).max().unwrap_or(0) as usize;
+        let mut exists = vec![false; max_id + 1];
+        for b in &self.buildings {
+            exists[b.id as usize] = true;
+        }
+        for (idx, t) in self.tiles.iter().enumerate() {
+            if let Some(bid) = t.building_id {
+                if (bid as usize) > max_id || !exists[bid as usize] {
+                    return Err(format!(
+                        "tile {idx} references missing building_id {bid}"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn from_json(json: &str) -> Result<Self, String> {
         let save: SaveFile<Self> = serde_json::from_str(json).map_err(|e| e.to_string())?;
         if save.version != SAVE_VERSION {
@@ -191,20 +327,7 @@ impl World {
             ));
         }
         let world = save.data;
-        if world.tiles.len() != world.width.saturating_mul(world.height) {
-            return Err(format!(
-                "tiles length {} does not match {}x{}",
-                world.tiles.len(),
-                world.width,
-                world.height
-            ));
-        }
-        if world.tax_rate > 20 {
-            return Err(format!("invalid tax_rate: {}", world.tax_rate));
-        }
-        if world.wind.0.abs() > 1 || world.wind.1.abs() > 1 {
-            return Err(format!("invalid wind: {:?}", world.wind));
-        }
+        world.validate_invariants()?;
         Ok(world)
     }
 }

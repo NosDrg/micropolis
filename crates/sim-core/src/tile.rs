@@ -7,11 +7,14 @@ pub enum TileKind {
     Water,
     Road,
     Avenue,
+    Highway,
     Bridge,
     PowerLine,
     PowerPlant,
     HydroDam,
     WaterPump,
+    WaterTower,
+    FireHydrant,
     ZoneR,
     ZoneC,
     ZoneI,
@@ -24,11 +27,9 @@ pub enum TileKind {
 pub struct Tile {
     pub kind: TileKind,
     pub elevation: u8,
-    pub density: u8,
+    pub building_id: Option<u32>,
     pub powered: bool,
     pub watered: bool,
-    pub pollution: u8,
-    pub land_value: u8,
     pub traffic: u8,
     pub water_depth: u16,
     pub voltage: u8,
@@ -36,7 +37,6 @@ pub struct Tile {
     pub fire_intensity: u8,
     pub soil_moisture: u8,
     pub congestion: u8,
-    pub hydro_output: u32,
 }
 
 pub fn is_service_active(tile: &Tile) -> bool {

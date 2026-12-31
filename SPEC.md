@@ -2,7 +2,7 @@
 
 ## Workspace Architecture & Principles
 - `Cargo.toml` — Cargo workspace root (`resolver = "2"`).
-- `crates/sim-core` — Headless, deterministic simulation engine (`tile`, `world`, `command`, `terrain`, `weather`, `hydrology`, `fire`, `systems`, `traffic`).
+- `crates/sim-core` — Headless, deterministic simulation engine (`building`, `tile`, `world`, `command`, `terrain`, `weather`, `hydrology`, `fire`, `systems`, `traffic`).
 - `crates/sim-api` — JSON-serializable agent/session API (`Session`, `ActionAck`, `CitySummary`, `RegionView`, `WorldSnapshot`).
 - `crates/sim-api/src/bin/sim-cli.rs` — Headless NDJSON CLI runner (`sim-cli`).
 - **Core Principles**:
@@ -10,9 +10,24 @@
   - **Flat Arrays & Scratch Buffers**: Row-major `Vec<Tile>` (`index = y * width + x`, origin `(0, 0)` top-left, `0 <= x < width`, `0 <= y < height`) with reusable `#[serde(skip)]` scratch buffers.
   - **Minimal Dependencies**: Only `serde`, `serde_json`, `rand`, and `rand_chacha`.
 
-## Core Data Structures (`sim-core`)
-- `TileKind` (`#[default] Empty`): `Empty`, `Water`, `Road`, `Avenue`, `Bridge`, `PowerLine`, `PowerPlant`, `HydroDam`, `WaterPump`, `ZoneR`, `ZoneC`, `ZoneI`, `Park`, `FireStation`, `School`.
-- `Tile`: `kind: TileKind`, `elevation: u8`, `density: u8`, `powered: bool`, `watered: bool`, `pollution: u8`, `land_value: u8`, `traffic: u8`, `water_depth: u16`, `voltage: u8`, `water_pressure: u8`, `fire_intensity: u8`, `soil_moisture: u8` (`0..=100`), `congestion: u8` (`0..=200`), `hydro_output: u32`.
+## Core Data Structures (`sim-core` — v3 Phase 1, 1 tile = 1m)
+- `TileKind` (`#[default] Empty`): `Empty`, `Water`, `Road`, `Avenue`, `Highway`, `Bridge`, `PowerLine`, `PowerPlant`, `HydroDam`, `WaterPump`, `WaterTower`, `FireHydrant`, `ZoneR`, `ZoneC`, `ZoneI`, `Park`, `FireStation`, `School`.
+- `Tile` (compact): `kind: TileKind`, `elevation: u8`, `building_id: Option<u32>`, `powered: bool`, `watered: bool`, `traffic: u8`, `water_depth: u16`, `voltage: u8`, `water_pressure: u8`, `fire_intensity: u8`, `soil_moisture: u8` (`0..=100`), `congestion: u8` (`0..=200`).
+- `CoarseGrid` (`CHUNK_SIZE = 8`, `coarse_w = width.div_ceil(8)`, `coarse_h = height.div_ceil(8)`): stores `pollution: Vec<u8>` and `land_value: Vec<u8>` (default `50`), accessed via `World::coarse_idx`, `pollution_at`, `land_value_at`. `update_environment` runs entirely on `CoarseGrid`.
+- Active Chunks (`active_hydro_chunks`, `active_fire_chunks`, length `coarse_w * coarse_h`): `hydrology` and `fire` only process active chunks (+1-chunk halo for cross-border flow/spread), early-exit when none are active, and clear flags once dry/extinguished.
+- Scale-Aware Terrain (`terrain.rs`): pure integer bilinear interpolation (no `f32`) with `river_half_width = (width.min(height) / 64).clamp(2, 12)` and monotonically non-increasing river elevation from highland to outlet (`0`).
+- `Building` (`building.rs`): `id: u32`, `kind: TileKind`, `x: usize`, `y: usize`, `w: u16`, `h: u16`, `floors: u8`, `powered: bool`, `watered: bool`, `water_storage: u8`, `hydro_output: u32`. Stored in `World::buildings: Vec<Building>` with `next_building_id: u32`.
+- Footprint validation (`validate_footprint`, 1 tile = 1m):
+  - Fixed: `FireHydrant` (`1x1`, f=1), `WaterTower` (`4x4`, f=1), `WaterPump` (`6x6`, f=1), `PowerPlant` (`12x12`, f=1).
+  - Roads: `Road` (min dim `4`), `Avenue` (min dim `8`), `Highway` (min dim `12`), `Bridge` (min dim in `{4, 8, 12}`, max dim `<= 96`).
+  - Min–Max: `ZoneR`/`ZoneC`/`ZoneI` (`6..=24` x `6..=24`, `floors 1..=30`), `Park` (`4..=48` x `4..=48`, f=1), `School`/`FireStation` (`8..=20` x `8..=20`, `floors 1..=4`), `HydroDam` (min dim `4..=8`, max dim `8..=48`, f=1).
+- `Command`:
+  - `Build { x, y, w, h, floors, kind }` — validates bounds, footprint, no overlapping `building_id`, terrain (`Water` only for `Bridge`/`HydroDam`), deducts `unit_cost * area * floors + high_rise_surcharge`, stamps `tile.kind` and `tile.building_id = Some(id)`.
+  - `UpgradeFloors { building_id, target_floors }` — validates `target_floors > b.floors` and within max floors; deducts `mobilization_fee (50 + 2*area) + (delta_base * 135) / 100 + surcharge_delta`.
+  - `Bulldoze { x, y }` — removes entire `Building` footprint (restoring `Water` for `Bridge`/`HydroDam`, else `Empty`).
+  - `Step { ticks }`, `SetTaxRate { rate }`, `IssueBond { amount }`, `RepayBond { amount }`.
+- Building-level scaling: Economy (`ZoneR` residents `area*floors/2`, `ZoneC` jobs `area*floors/3`, `ZoneI` jobs `area*floors/2`, `School` capacity `area*floors*2`, upkeep), Power (`area*floors` + HVAC + high-rise surcharge when `floors > 5`), Water (`min_water_pressure = 10 + floors * 2`), `HydroDam` (`dam_length * dam_head`), and `FireHydrant` (`1x1`, watered `-8`/tick within Manhattan radius `8`).
+- `SAVE_VERSION = 3`.
 - `Commuter`: `home: (usize, usize)`, `work: (usize, usize)`, `path: Vec<(usize, usize)>`, `delay: u8`.
 - `Season` (`#[default] Spring`): `Spring`, `Summer`, `Autumn`, `Winter`.
 - `World`:
@@ -64,10 +79,9 @@ Each tick increments `tick += 1`, advances `rng` by one `u64`, and runs:
    - Active `FireStation`s dispatch via bounded multi-source Dijkstra over drivable `Road`/`Avenue` (`water_depth < 15`) and `Bridge` (`water_depth < 30`, shallow flood penalty at `>= 20`) tiles (`step_cost = (8 if Avenue else 10) + (if congestion > 50 { (congestion - 50) / 5 } else { 0 }) + shallow_flood_penalty`): adjacent or `road_cost <= FAST_RESPONSE_COST (40)` applies `-FULL_SUPPRESSION (20)`, `41..=MAX_FIRE_TRAVEL_COST (80)` applies `-DELAYED_SUPPRESSION (10)`, unreachable applies `0`.
    - Every `FIRE_DAMAGE_INTERVAL = 5` ticks (`tick > 0`), `ZoneR/C/I` with `fire_intensity >= FIRE_DAMAGE_THRESHOLD (60)` lose `1` density.
 6. **`traffic::update_traffic`**:
-   - Runs every `TRAFFIC_INTERVAL = 5` ticks (`tick > 0`); clears `traffic` and `commuters`.
-   - Drivable tiles: `Road` (`ROAD_CAPACITY = 20`, `BASE_COST_ROAD = 10`, `water_depth < 15`), `Avenue` (`AVENUE_CAPACITY = 50`, `BASE_COST_AVENUE = 8`, `water_depth < 15`), and `Bridge` (`BRIDGE_CAPACITY = 30`, `BASE_COST_BRIDGE = 10`, `water_depth < 30`).
-   - For each `ZoneR` (`density > 0`), routes to nearest reachable `ZoneC`/`ZoneI` (by Manhattan distance, tie-broken by `y`, `x`) via congestion-weighted A* (`step_cost = base + (if congestion > 50 { (congestion - 50) / 5 } else { 0 }) + (50 if water_depth >= 10 else 0)`, admissible heuristic `manhattan * BASE_COST_AVENUE`).
-   - Spawns `density` commuters along the path, incrementing `traffic` (saturating at `255`), sets each commuter's `delay` to the count of path tiles with `traffic > CONGESTION_THRESHOLD (10)`, computes `tile.congestion = (traffic * 100 / capacity).min(200)` for `Road`/`Avenue` (`0` otherwise), and sets `world.avg_congestion` to the integer average across active (`traffic > 0`) road/avenue tiles.
+   - Runs every `TRAFFIC_INTERVAL = 5` ticks (`tick > 0`); clears `traffic` and `congestion` strictly on `dirty_traffic_tiles` (no full-grid scan).
+   - Drivable tiles: `Road` (`cap=20, cost=10, depth<15`), `Bridge` (`cap=30, cost=10, depth<30`), `Avenue` (`cap=50, cost=8, depth<15`), `Highway` (`cap=100, cost=6, depth<15`). Admissible A* heuristic `manhattan * BASE_COST_HIGHWAY (6)`.
+   - Building-level flow aggregation & transient `RouteCache` (`BTreeMap<u32, CachedRoute>`, `#[serde(skip)]`): for each `ZoneR` building with `residents > 0`, reuses cached route if `road_version` matches `World::road_version`, destination exists, all path tiles remain drivable, and `(tick - computed_tick) < 20` or max path congestion `< 120`; otherwise reroutes via stamped A* to nearest `ZoneC`/`ZoneI` building (tie-broken by `building_id`). Applies `trip_volume = ((residents / 10).max(1)).min(255)` along the path and computes `tile.congestion` and `world.avg_congestion` over `dirty_traffic_tiles`.
 7. **`systems::update_environment`**:
    - Pollution emitters: `PowerPlant` (`20 * (density + 1)`), `ZoneI` (`12 * (density + 1)`), burning tiles (`+30`). Diffused asymmetrically along `wind` for Manhattan `dist <= 6` where `eff_dist_2x = 2 * dist - dot <= 8` (`dot` clamped to `-dist..=dist`), adding `base_emit * (9 - eff_dist_2x) / 9`.
    - Congested `Road`/`Avenue`: `traffic > 15` adds `+5` pollution to self and orthogonal neighbors; `congestion >= 80` adds `+10` local idling pollution.
@@ -94,12 +108,12 @@ Each tick increments `tick += 1`, advances `rng` by one `u64`, and runs:
 - **`terrain::generate_terrain`** (`World::with_terrain` / `World::generate_terrain`): Deterministic coarse value-noise grid (`(w/4).max(2)+1` x `(h/4).max(2)+1`) with bilinear interpolation + 2 passes of 3x3 box smoothing, normalized to `elevation 1..=5` (`Empty`). Carves a continuous orthogonally connected meandering `Water` river from `x = 0` (`elevation = 3`, initial `water_depth = 10`) stepping monotonically down to `x = w - 1` (`elevation = 0`) (35% chance of 2-tile width) and clamps adjacent riverbanks to `elevation <= 2`.
 - **Save/Load Invariants** (`World::from_json`, `Session::from_json`): Wrapped in `SaveFile<T> { version: SAVE_VERSION (2), data: T }`. Rejects invalid JSON, unsupported `version != 2`, `tiles.len() != width * height`, `tax_rate > 20`, or `wind` components outside `-1..=1`. Serializes `ChaCha8Rng` state for exact post-reload determinism.
 
-## `sim-api` & `sim-cli` Contracts
-- **`Session`**: wraps `world: World` and `seed: u64` (`new`, `with_terrain`, `to_json`, `from_json`).
-- **`apply_json_command(&mut self, json: &str) -> Result<ActionAck, String>`**: accepts a single `Command` or JSON array of `Command`s; returns `ActionAck { applied, tick, funds }`.
-- **`get_summary(&self) -> CitySummary`**: `tick`, `funds`, `population` (`sum(ZoneR.density * 10)`), `rci_counts` (`[R, C, I]`), `unpowered_zones`, `unwatered_zones`, `congested_roads` (`traffic > 10`), `avg_land_value`, `avg_pollution`, `season`, `temperature`, `rain_intensity`, `wind`, `tax_rate`, `debt`, `happiness`, `flooded_tiles` (`water_depth >= 10`), `burning_tiles` (`fire_intensity > 0`), `park_count`, `fire_station_count`, `school_count`, `residents`, `jobs`, `employed`, `unemployment_rate`, `r_demand`, `c_demand`, `i_demand`, `avg_congestion`, `water_tower_count`, `avenue_count`, `hydro_dam_count`, `bridge_count`.
-- **`inspect_region(&self, x, y, radius) -> RegionView`**: clamped square slice `{ x0, y0, width, height, tiles }` (each `Tile` includes `soil_moisture`, `congestion`, `hydro_output`).
-- **`get_snapshot(&self) -> WorldSnapshot`**: global state (`width`, `height`, `tick`, `funds`, `season`, `temperature`, `rain_intensity`, `wind`, `tax_rate`, `debt`, `happiness`, `residents`, `jobs`, `employed`, `unemployment_rate`, `r_demand`, `c_demand`, `i_demand`, `avg_congestion`) + flat arrays (`kinds`, `densities`, `powered`, `watered`, `traffic`, `elevations`, `water_depths`, `voltages`, `water_pressures`, `fire_intensities`, `soil_moistures`, `water_storages`, `congestions`, `hydro_outputs`).
+## `sim-api` & `sim-cli` Contracts (v3)
+- **`Session`**: wraps `world: World` and `seed: u64` (`new`, `with_terrain`, `to_json`, `from_json` with `SAVE_VERSION = 3` and `World::validate_invariants()`).
+- **`apply_json_command(&mut self, json: &str) -> Result<ActionAck, String>`**: accepts a single v3 `Command` (`Build { x, y, w, h, floors, kind }`, `UpgradeFloors { building_id, target_floors }`, `Bulldoze`, `Step`, `SetTaxRate`, `IssueBond`, `RepayBond`) or JSON array; returns `ActionAck { applied, tick, funds }`.
+- **`get_summary(&self) -> CitySummary`**: includes `building_count`, `fire_hydrant_count`, `highway_count`, `rci_counts`, `unpowered_zones`, `unwatered_zones`, `congested_roads`, `avg_land_value`/`avg_pollution` (from `CoarseGrid`), weather, economy, and utility metrics.
+- **`inspect_region(&self, x, y, radius) -> RegionView`**: clamped square slice `{ x0, y0, width, height, tiles: Vec<RegionTile> }` exposing fine-tile state plus `building_id`, `pollution` (`pollution_at`), and `land_value` (`land_value_at`).
+- **`get_snapshot(&self) -> WorldSnapshot`**: large-map friendly (`1024x1024`) snapshot exposing global metadata, `buildings: Vec<BuildingView>`, and `coarse_layers: CoarseLayers` (`chunk_size = 8`, `coarse_w`, `coarse_h`, `pollutions`, `land_values`).
 - **`sim-cli` Flags & NDJSON Behavior**:
   - `--width <usize>` (default `32`), `--height <usize>` (default `32`), `--seed <u64>` (default `42`), `--terrain` (use procedural terrain), `--load <path>` (load saved `Session` JSON, overriding dimensions/seed/terrain), `--input <path>` (NDJSON command file; defaults to `stdin`), `--save <path>` (write final `Session` JSON), `--every <u64>` (`N > 0`: emit `CitySummary` every `N` ticks during `Step`; `0`: emit after every input line; omitted: emit once at end).
   - Reads NDJSON (single `Command` or JSON array per non-empty line) and emits `CitySummary` JSON lines to `stdout`.
