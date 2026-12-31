@@ -4,6 +4,14 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>Micropolis v3 — City Builder</title>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.169.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.169.0/examples/jsm/"
+  }
+}
+</script>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
@@ -15,8 +23,13 @@
   /* Full-screen hero canvas */
   #map {
     position: fixed; inset: 0; width: 100vw; height: 100vh; display: block;
-    background: #0b0f14;
+    background: #0b0f14; z-index: 0;
   }
+  #canvas3d {
+    position: fixed; inset: 0; width: 100vw; height: 100vh; display: none;
+    background: #0b0f14; z-index: 1;
+  }
+  #canvas3d canvas { display: block; width: 100%; height: 100%; }
 
   /* Translucent HUD surfaces */
   .hud-panel {
@@ -229,6 +242,7 @@
 </head>
 <body>
   <canvas id="map"></canvas>
+  <div id="canvas3d"></div>
 
   <!-- Top Bar -->
   <header id="topbar" class="hud-panel">
@@ -296,6 +310,13 @@
         <button id="spd-2" onclick="setSpeed(2)" title="2x speed">2x</button>
         <button id="spd-5" onclick="setSpeed(5)" title="5x speed">5x</button>
         <button onclick="sendStep(1)" title="Advance 1 tick">+1</button>
+      </div>
+
+      <div class="tb-sep"></div>
+
+      <div class="speed-btns" title="Switch 2D / 3D View (Hotkey: V)">
+        <button id="view-2d" class="active" onclick="setViewMode('2d')">2D</button>
+        <button id="view-3d" onclick="setViewMode('3d')">3D</button>
       </div>
 
       <div class="tb-sep"></div>
@@ -478,6 +499,13 @@ let prevDamageById = new Map();
 let activeAlerts = { fire: [], unpowered: [], unwatered: [], damaged: [], traffic: false };
 let alertCycleIndex = { fire: 0, unpowered: 0, unwatered: 0, damaged: 0 };
 let pulseTarget = null;
+let viewMode = '2d';
+let THREE_MOD = null, OrbitControls_MOD = null;
+let renderer3d = null, scene3d = null, camera3d = null, controls3d = null;
+let terrainGroup3d = null, buildingsMesh3d = null, buildingsCapacity3d = 0;
+let instanceBuildingIds = [], raf3d = null;
+let down3dX = 0, down3dY = 0;
+const ELEV_SCALE_3D = 2.2;
 
 const canvas = document.getElementById('map');
 const ctx = canvas.getContext('2d');
@@ -547,9 +575,13 @@ function jumpCameraFromMinimap(e) {
   const my = Math.max(0, Math.min(rect.height, e.clientY - rect.top));
   const wx = (mx / rect.width) * terrain.width;
   const wy = (my / rect.height) * terrain.height;
-  camX = viewW / 2 - wx * zoom;
-  camY = viewH / 2 - wy * zoom;
-  render();
+  if (viewMode === '3d' && controls3d && camera3d) {
+    focus3DAt(wx, wy);
+  } else {
+    camX = viewW / 2 - wx * zoom;
+    camY = viewH / 2 - wy * zoom;
+    render();
+  }
 }
 
 miniCanvas.addEventListener('mousedown', e => {
@@ -878,12 +910,25 @@ function resize() {
   canvas.height = Math.round(newH * dpr);
   canvas.style.width = newW + 'px';
   canvas.style.height = newH + 'px';
+  if (renderer3d && camera3d) {
+    camera3d.aspect = newW / Math.max(1, newH);
+    camera3d.updateProjectionMatrix();
+    renderer3d.setSize(newW, newH);
+  }
   render();
 }
 window.addEventListener('resize', resize);
 
 function resetView() {
   if (!terrain) return;
+  if (viewMode === '3d' && controls3d && camera3d) {
+    const cx = terrain.width / 2, cz = terrain.height / 2;
+    const dist = Math.max(terrain.width, terrain.height) * 0.72;
+    controls3d.target.set(cx, 0, cz);
+    camera3d.position.set(cx, dist * 0.65, cz + dist * 0.7);
+    controls3d.update();
+    return;
+  }
   const pad = 80;
   zoom = Math.min((viewW - pad) / terrain.width, (viewH - pad) / terrain.height);
   camX = (viewW - terrain.width * zoom) / 2;
@@ -965,6 +1010,7 @@ async function postCommand(cmd, okMsg = null) {
     await Promise.all([refreshOverlay(), fetchSelectedDiagnostics()]);
     updateAlerts();
     updateInspector();
+    if (viewMode === '3d') sync3DBuildings();
     render();
   } finally {
     stepInFlight = false;
@@ -1005,6 +1051,7 @@ async function handleLoadFile(input) {
     if (!res.ok || !data.ok) { showToast(data.error || 'Failed to load save file', 'err'); return; }
     terrain = await (await fetch('/api/terrain')).json();
     buildMinimapTerrain();
+    if (scene3d) rebuild3DTerrain();
     snapshot = data.snapshot; summary = data.summary;
     selectedId = null; selectedDiag = null;
     prevFunds = null; lastFundsDelta = 0; metricHistory = [];
@@ -1015,6 +1062,7 @@ async function handleLoadFile(input) {
     await refreshOverlay();
     updateAlerts();
     updateInspector();
+    if (scene3d) sync3DBuildings();
     resetView();
     showToast(`Loaded ${file.name} (tick ${summary.tick})`, 'ok');
   } catch (e) {
@@ -1126,10 +1174,14 @@ function updateAlerts() {
 }
 
 function jumpToWorld(wx, wy, targetBuildingId = null) {
-  if (zoom < 4) zoom = 4;
-  camX = viewW / 2 - wx * zoom;
-  camY = viewH / 2 - wy * zoom;
-  pulseTarget = { x: wx, y: wy, start: performance.now(), duration: 1500 };
+  if (viewMode === '3d' && controls3d && camera3d) {
+    focus3DAt(wx, wy, 48);
+  } else {
+    if (zoom < 4) zoom = 4;
+    camX = viewW / 2 - wx * zoom;
+    camY = viewH / 2 - wy * zoom;
+    pulseTarget = { x: wx, y: wy, start: performance.now(), duration: 1500 };
+  }
 
   if (targetBuildingId !== null) {
     selectCategory('inspect');
@@ -1137,6 +1189,7 @@ function jumpToWorld(wx, wy, targetBuildingId = null) {
     selectedDiag = null;
     toggleDrawer(true);
     updateInspector();
+    if (viewMode === '3d') sync3DBuildings();
     fetchSelectedDiagnostics().then(() => updateInspector());
   }
   render();
@@ -1641,7 +1694,12 @@ window.addEventListener('keydown', e => {
   if (e.key === 'Escape') {
     selectedId = null; selectedDiag = null;
     updateInspector();
+    if (viewMode === '3d') sync3DBuildings();
     selectCategory('inspect');
+    return;
+  }
+  if (k === 'v') {
+    setViewMode(viewMode === '2d' ? '3d' : '2d');
     return;
   }
   const map = { '1': 'inspect', '2': 'roads', '3': 'zones', '4': 'utilities', '5': 'services', '6': 'bulldoze' };
@@ -1665,19 +1723,314 @@ function panLoop(ts) {
     if (keysDown.has('w') || keysDown.has('arrowup')) dy += 1;
     if (keysDown.has('s') || keysDown.has('arrowdown')) dy -= 1;
     if (dx !== 0 || dy !== 0) {
-      // Scale inversely with zoom in world space => steady screen-space pan feel
-      const pxPerSec = 520;
-      const len = Math.hypot(dx, dy);
-      camX += (dx / len) * pxPerSec * dt;
-      camY += (dy / len) * pxPerSec * dt;
-      render();
+      if (viewMode === '3d' && controls3d && camera3d && THREE_MOD) {
+        const panSpeed = Math.max(30, camera3d.position.distanceTo(controls3d.target) * 0.75) * dt;
+        const forward = new THREE_MOD.Vector3();
+        camera3d.getWorldDirection(forward);
+        forward.y = 0;
+        if (forward.lengthSq() > 0) forward.normalize();
+        const right = new THREE_MOD.Vector3().crossVectors(forward, new THREE_MOD.Vector3(0, 1, 0)).normalize();
+        const move = new THREE_MOD.Vector3();
+        const len = Math.hypot(dx, dy);
+        // dy > 0 is W/Up (forward), dx > 0 is A/Left (-right)
+        move.addScaledVector(forward, (dy / len) * panSpeed);
+        move.addScaledVector(right, (-dx / len) * panSpeed);
+        controls3d.target.add(move);
+        camera3d.position.add(move);
+        controls3d.update();
+      } else {
+        const pxPerSec = 520;
+        const len = Math.hypot(dx, dy);
+        camX += (dx / len) * pxPerSec * dt;
+        camY += (dy / len) * pxPerSec * dt;
+        render();
+      }
     }
-  } else if (pulseTarget) {
+  } else if (pulseTarget && viewMode === '2d') {
     render();
   }
   requestAnimationFrame(panLoop);
 }
 requestAnimationFrame(panLoop);
+
+/* ==================== THREE.JS 3D VIEW MODE ==================== */
+function sampleElevation3D(wx, wy) {
+  if (!terrain) return 0;
+  const cx = Math.max(0, Math.min(terrain.coarse_w - 1, Math.floor(wx / terrain.chunk_size)));
+  const cy = Math.max(0, Math.min(terrain.coarse_h - 1, Math.floor(wy / terrain.chunk_size)));
+  const ci = cy * terrain.coarse_w + cx;
+  if (terrain.water_mask && terrain.water_mask[ci]) return 0;
+  return (terrain.elevations[ci] || 0) * ELEV_SCALE_3D;
+}
+
+function buildingHeight3D(b) {
+  if (['Road', 'Avenue', 'Highway', 'Bridge', 'Park'].includes(b.kind)) return 0.35;
+  if (b.kind === 'PowerLine') return 2.2;
+  if (b.kind === 'FireHydrant') return 1.2;
+  if (b.kind === 'WaterTower') return 10.0;
+  if (b.kind === 'PowerPlant') return 9.0;
+  if (b.kind === 'WaterPump') return 5.0;
+  if (b.kind === 'HydroDam') return 7.0;
+  if (b.kind === 'GarbageFacility') return 4.5;
+  return Math.max(1, b.floors) * 3.5;
+}
+
+async function ensureThreeLoaded() {
+  if (THREE_MOD && OrbitControls_MOD) return true;
+  try {
+    const [three, controls] = await Promise.all([
+      import('three'),
+      import('three/addons/controls/OrbitControls.js')
+    ]);
+    THREE_MOD = three;
+    OrbitControls_MOD = controls.OrbitControls;
+    return true;
+  } catch (e) {
+    showToast('3D mode unavailable (failed to load Three.js)', 'err');
+    return false;
+  }
+}
+
+function init3DScene() {
+  const THREE = THREE_MOD;
+  const container = document.getElementById('canvas3d');
+  renderer3d = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+  renderer3d.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer3d.setSize(viewW, viewH);
+  renderer3d.setClearColor(0x0b0f14, 1);
+  container.innerHTML = '';
+  container.appendChild(renderer3d.domElement);
+
+  scene3d = new THREE.Scene();
+  const maxDim = terrain ? Math.max(terrain.width, terrain.height) : 256;
+  scene3d.fog = new THREE.FogExp2(0x0b0f14, 0.45 / Math.max(256, maxDim));
+
+  camera3d = new THREE.PerspectiveCamera(48, viewW / Math.max(1, viewH), 1, maxDim * 4);
+  controls3d = new OrbitControls_MOD(camera3d, renderer3d.domElement);
+  controls3d.enableDamping = true;
+  controls3d.dampingFactor = 0.08;
+  controls3d.maxPolarAngle = Math.PI * 0.47;
+  controls3d.minDistance = 12;
+  controls3d.maxDistance = maxDim * 1.8;
+
+  const hemi = new THREE.HemisphereLight(0xcbd5e1, 0x1e293b, 0.75);
+  scene3d.add(hemi);
+  const sun = new THREE.DirectionalLight(0xfff7ed, 1.15);
+  sun.position.set(maxDim * 0.6, maxDim * 0.9, maxDim * 0.4);
+  scene3d.add(sun);
+
+  // Raycast click to inspect building in 3D
+  renderer3d.domElement.addEventListener('mousedown', e => {
+    down3dX = e.clientX; down3dY = e.clientY;
+  });
+  renderer3d.domElement.addEventListener('mouseup', e => {
+    if (e.button !== 0 || Math.hypot(e.clientX - down3dX, e.clientY - down3dY) >= 5) return;
+    if (!buildingsMesh3d || !snapshot) return;
+    const ndc = new THREE.Vector2(
+      (e.clientX / viewW) * 2 - 1,
+      -(e.clientY / viewH) * 2 + 1
+    );
+    const raycaster = new THREE.Raycaster();
+    raycaster.setFromCamera(ndc, camera3d);
+    const hits = raycaster.intersectObject(buildingsMesh3d, false);
+    if (hits.length > 0 && hits[0].instanceId !== undefined) {
+      const bid = instanceBuildingIds[hits[0].instanceId];
+      if (bid !== undefined) {
+        selectedId = bid;
+        selectedDiag = null;
+        toggleDrawer(true);
+        updateInspector();
+        sync3DBuildings();
+        fetchSelectedDiagnostics().then(() => updateInspector());
+      }
+    }
+  });
+
+  rebuild3DTerrain();
+  sync3DBuildings();
+}
+
+function rebuild3DTerrain() {
+  if (!scene3d || !terrain || !THREE_MOD) return;
+  const THREE = THREE_MOD;
+  if (terrainGroup3d) {
+    scene3d.remove(terrainGroup3d);
+    terrainGroup3d.traverse(obj => {
+      if (obj.geometry) obj.geometry.dispose();
+      if (obj.material) obj.material.dispose();
+    });
+  }
+  terrainGroup3d = new THREE.Group();
+
+  const segX = Math.min(192, Math.max(8, terrain.coarse_w));
+  const segY = Math.min(192, Math.max(8, terrain.coarse_h));
+  const geo = new THREE.PlaneGeometry(terrain.width, terrain.height, segX, segY);
+  geo.rotateX(-Math.PI / 2);
+  geo.translate(terrain.width / 2, 0, terrain.height / 2);
+
+  const pos = geo.attributes.position;
+  const colors = new Float32Array(pos.count * 3);
+  const cWater = new THREE.Color('#1d4ed8');
+  const cLow = new THREE.Color('#1f3628');
+  const cMid = new THREE.Color('#324a34');
+  const cHigh = new THREE.Color('#57534e');
+  const tmp = new THREE.Color();
+
+  for (let i = 0; i < pos.count; i++) {
+    const wx = pos.getX(i);
+    const wz = pos.getZ(i);
+    const cx = Math.max(0, Math.min(terrain.coarse_w - 1, Math.floor(wx / terrain.chunk_size)));
+    const cy = Math.max(0, Math.min(terrain.coarse_h - 1, Math.floor(wz / terrain.chunk_size)));
+    const ci = cy * terrain.coarse_w + cx;
+    const isWater = terrain.water_mask && terrain.water_mask[ci];
+    const e = terrain.elevations[ci] || 0;
+    const y = isWater ? 0 : e * ELEV_SCALE_3D;
+    pos.setY(i, y);
+
+    if (isWater) {
+      tmp.copy(cWater);
+    } else if (e <= 2) {
+      tmp.copy(cLow).lerp(cMid, e / 2);
+    } else {
+      tmp.copy(cMid).lerp(cHigh, Math.min(1, (e - 2) / 3));
+    }
+    colors[i * 3] = tmp.r;
+    colors[i * 3 + 1] = tmp.g;
+    colors[i * 3 + 2] = tmp.b;
+  }
+  geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  geo.computeVertexNormals();
+
+  const mat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.92, metalness: 0.02 });
+  terrainGroup3d.add(new THREE.Mesh(geo, mat));
+
+  // Subtle semi-transparent water plane at river level
+  const wGeo = new THREE.PlaneGeometry(terrain.width, terrain.height);
+  wGeo.rotateX(-Math.PI / 2);
+  wGeo.translate(terrain.width / 2, 0.55, terrain.height / 2);
+  const wMat = new THREE.MeshStandardMaterial({
+    color: 0x1d4ed8, transparent: true, opacity: 0.42, roughness: 0.25, metalness: 0.15
+  });
+  terrainGroup3d.add(new THREE.Mesh(wGeo, wMat));
+  scene3d.add(terrainGroup3d);
+}
+
+function sync3DBuildings() {
+  if (!scene3d || !snapshot || !THREE_MOD) return;
+  const THREE = THREE_MOD;
+  const list = snapshot.buildings;
+  const count = list.length;
+
+  if (!buildingsMesh3d || count > buildingsCapacity3d) {
+    if (buildingsMesh3d) {
+      scene3d.remove(buildingsMesh3d);
+      buildingsMesh3d.geometry.dispose();
+      buildingsMesh3d.material.dispose();
+    }
+    buildingsCapacity3d = Math.max(256, count * 2);
+    const geo = new THREE.BoxGeometry(1, 1, 1);
+    const mat = new THREE.MeshStandardMaterial({ roughness: 0.65, metalness: 0.1 });
+    buildingsMesh3d = new THREE.InstancedMesh(geo, mat, buildingsCapacity3d);
+    buildingsMesh3d.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    scene3d.add(buildingsMesh3d);
+  }
+
+  buildingsMesh3d.count = count;
+  instanceBuildingIds = new Array(count);
+
+  const dummy = new THREE.Object3D();
+  const color = new THREE.Color();
+  const warnTint = new THREE.Color('#7f1d1d');
+  const selTint = new THREE.Color('#ffffff');
+  const reqUtil = new Set(['ZoneR','ZoneC','ZoneI','School','FireStation','Hospital']);
+
+  for (let i = 0; i < count; i++) {
+    const b = list[i];
+    instanceBuildingIds[i] = b.id;
+    const h = buildingHeight3D(b);
+    const cx = b.x + b.w / 2;
+    const cz = b.y + b.h / 2;
+    const baseElev = sampleElevation3D(cx, cz);
+
+    dummy.position.set(cx, baseElev + h / 2, cz);
+    dummy.scale.set(b.w, h, b.h);
+    dummy.updateMatrix();
+    buildingsMesh3d.setMatrixAt(i, dummy.matrix);
+
+    color.set(COLORS[b.kind] || '#c9d1d9');
+    if (b.id === selectedId) {
+      color.lerp(selTint, 0.45);
+    } else if (b.damage > 0 || (reqUtil.has(b.kind) && (!b.powered || !b.watered))) {
+      color.lerp(warnTint, 0.45);
+    }
+    buildingsMesh3d.setColorAt(i, color);
+  }
+
+  buildingsMesh3d.instanceMatrix.needsUpdate = true;
+  if (buildingsMesh3d.instanceColor) buildingsMesh3d.instanceColor.needsUpdate = true;
+  buildingsMesh3d.computeBoundingSphere();
+}
+
+function focus3DAt(wx, wy, dist = null) {
+  if (!controls3d || !camera3d) return;
+  const elev = sampleElevation3D(wx, wy);
+  const offset = camera3d.position.clone().sub(controls3d.target);
+  if (dist !== null) {
+    offset.setLength(dist);
+  }
+  controls3d.target.set(wx, elev, wy);
+  camera3d.position.copy(controls3d.target).add(offset);
+  controls3d.update();
+}
+
+function loop3D() {
+  if (viewMode !== '3d' || !renderer3d || !scene3d || !camera3d) {
+    raf3d = null;
+    return;
+  }
+  controls3d.update();
+  renderer3d.render(scene3d, camera3d);
+  raf3d = requestAnimationFrame(loop3D);
+}
+
+async function setViewMode(next) {
+  if (next === viewMode) return;
+  if (next === '3d') {
+    const ok = await ensureThreeLoaded();
+    if (!ok) return;
+    if (!renderer3d) init3DScene();
+    else sync3DBuildings();
+
+    // Sync 2D world center -> 3D camera target
+    const wx = (viewW / 2 - camX) / zoom;
+    const wy = (viewH / 2 - camY) / zoom;
+    const dist = Math.max(30, Math.min((terrain ? terrain.width : 256) * 1.1, viewH / Math.max(0.5, zoom)));
+    const elev = sampleElevation3D(wx, wy);
+    controls3d.target.set(wx, elev, wy);
+    camera3d.position.set(wx, elev + dist * 0.65, wy + dist * 0.72);
+    controls3d.update();
+
+    viewMode = '3d';
+    document.getElementById('canvas3d').style.display = 'block';
+    document.getElementById('map').style.display = 'none';
+    document.getElementById('view-2d').classList.remove('active');
+    document.getElementById('view-3d').classList.add('active');
+    if (!raf3d) raf3d = requestAnimationFrame(loop3D);
+  } else {
+    // Sync 3D target -> 2D camera center
+    if (controls3d) {
+      camX = viewW / 2 - controls3d.target.x * zoom;
+      camY = viewH / 2 - controls3d.target.z * zoom;
+    }
+    viewMode = '2d';
+    if (raf3d) { cancelAnimationFrame(raf3d); raf3d = null; }
+    document.getElementById('canvas3d').style.display = 'none';
+    document.getElementById('map').style.display = 'block';
+    document.getElementById('view-2d').classList.add('active');
+    document.getElementById('view-3d').classList.remove('active');
+    render();
+  }
+}
 
 init();
 </script>
