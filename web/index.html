@@ -1175,7 +1175,7 @@ function setRciBar(id, val) {
 
 function updateAlerts() {
   if (!snapshot || !summary) return;
-  const reqPower = new Set(['ZoneR','ZoneC','ZoneI','School','FireStation','Hospital','WaterPump','WaterTower','GarbageFacility']);
+  const reqPower = new Set(['ZoneR','ZoneC','ZoneI','School','FireStation','Hospital','WaterPump','WaterTower','GarbageFacility','Substation']);
   const reqWater = new Set(['ZoneR','ZoneC','ZoneI','School','FireStation','Hospital','FireHydrant']);
 
   const fireTargets = [];
@@ -1349,8 +1349,8 @@ function updateInspector() {
   const rows = [
     ['ID', '#' + b.id], ['Kind', b.kind],
     ['Footprint', `${b.w}×${b.h}m`], ['Floors', b.floors + 'F'],
-    ['Power', b.powered ? '<span class="ok-txt">ON</span>' : '<span class="warn">OFF</span>'],
-    ['Water', b.watered ? '<span class="ok-txt">ON</span>' : '<span class="warn">OFF</span>']
+    ['Power', b.power_ratio === 100 ? '<span class="ok-txt">100%</span>' : (b.power_ratio > 0 ? `<span class="warn">${b.power_ratio}%</span>` : '<span class="warn">OFF</span>')],
+    ['Water', b.water_ratio === 100 ? '<span class="ok-txt">100%</span>' : (b.water_ratio > 0 ? `<span class="warn">${b.water_ratio}%</span>` : '<span class="warn">OFF</span>')]
   ];
   if (b.damage > 0) rows.push(['Damage', `<span class="warn">${b.damage}%</span>`]);
   if (diag) {

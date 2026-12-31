@@ -170,6 +170,18 @@ pub enum OverlayData {
         coarse_h: usize,
         values: Vec<u8>,
     },
+    Pollution {
+        chunk_size: usize,
+        coarse_w: usize,
+        coarse_h: usize,
+        values: Vec<u8>,
+    },
+    LandValue {
+        chunk_size: usize,
+        coarse_w: usize,
+        coarse_h: usize,
+        values: Vec<u8>,
+    },
     Traffic {
         tiles: Vec<[u32; 3]>,
     },
@@ -745,6 +757,18 @@ impl Session {
                     values,
                 })
             }
+            "pollution" => Some(OverlayData::Pollution {
+                chunk_size: CHUNK_SIZE,
+                coarse_w: cw,
+                coarse_h: ch,
+                values: self.world.coarse.pollution.clone(),
+            }),
+            "land_value" => Some(OverlayData::LandValue {
+                chunk_size: CHUNK_SIZE,
+                coarse_w: cw,
+                coarse_h: ch,
+                values: self.world.coarse.land_value.clone(),
+            }),
             "traffic" => {
                 let mut tiles = Vec::new();
                 for (idx, t) in self.world.tiles.iter().enumerate() {
@@ -958,6 +982,34 @@ mod tests {
                 assert!(tiles.iter().all(|&[x, y, _]| (x as usize) < 40 && (y as usize) < 16));
             }
             _ => panic!("expected Traffic overlay"),
+        }
+
+        match s.overlay_data("pollution").unwrap() {
+            OverlayData::Pollution {
+                coarse_w,
+                coarse_h,
+                values,
+                ..
+            } => {
+                assert_eq!(coarse_w, 5);
+                assert_eq!(coarse_h, 2);
+                assert_eq!(values.len(), 10);
+            }
+            _ => panic!("expected Pollution overlay"),
+        }
+
+        match s.overlay_data("land_value").unwrap() {
+            OverlayData::LandValue {
+                coarse_w,
+                coarse_h,
+                values,
+                ..
+            } => {
+                assert_eq!(coarse_w, 5);
+                assert_eq!(coarse_h, 2);
+                assert_eq!(values.len(), 10);
+            }
+            _ => panic!("expected LandValue overlay"),
         }
 
         assert!(s.overlay_data("unknown").is_none());

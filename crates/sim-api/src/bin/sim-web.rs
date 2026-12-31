@@ -41,20 +41,23 @@ fn seed_starter_city(session: &mut Session) {
                      bw: u16,
                      bh: u16,
                      floors: u8,
-                     kind: TileKind| {
-        let _ = w.apply_command(Command::Build {
+                     kind: TileKind|
+     -> bool {
+        w.apply_command(Command::Build {
             x,
             y,
             w: bw,
             h: bh,
             floors,
             kind,
-        });
+        })
+        .is_ok()
     };
 
-    // Place a WaterPump (6x6) adjacent to the river
+    // Place a WaterPump (6x6) adjacent to the river, with a local PowerPlant & WaterPipe to the district
+    let mut pump_pos: Option<(usize, usize)> = None;
     'pump: for y in 0..height.saturating_sub(8) {
-        for x in 0..width.saturating_sub(8) {
+        for x in 8..width.saturating_sub(24) {
             if w.get_tile(x, y).is_some_and(|t| t.kind == TileKind::Empty)
                 && y + 6 < height
                 && w.get_tile(x, y + 6)
@@ -64,6 +67,11 @@ fn seed_starter_city(session: &mut Session) {
                 if w.get_tile(x, y)
                     .is_some_and(|t| t.kind == TileKind::WaterPump)
                 {
+                    // Power the riverbank WaterPump directly
+                    if !try_build(w, x + 6, y, 12, 12, 1, TileKind::PowerPlant) {
+                        try_build(w, x, y.saturating_sub(12), 12, 12, 1, TileKind::PowerPlant);
+                    }
+                    pump_pos = Some((x, y));
                     break 'pump;
                 }
             }
@@ -72,11 +80,12 @@ fn seed_starter_city(session: &mut Session) {
 
     // Core utilities & civic services
     try_build(w, 8, 8, 12, 12, 1, TileKind::PowerPlant);
-    try_build(w, 22, 8, 4, 4, 1, TileKind::WaterTower);
+    try_build(w, 20, 8, 6, 6, 1, TileKind::Substation);
     try_build(w, 28, 8, 8, 8, 2, TileKind::School);
     try_build(w, 38, 8, 8, 8, 2, TileKind::FireStation);
-    try_build(w, 48, 8, 12, 10, 1, TileKind::Park);
-    try_build(w, 20, 8, 1, 1, 1, TileKind::FireHydrant);
+    try_build(w, 48, 8, 8, 8, 2, TileKind::Hospital);
+    try_build(w, 58, 8, 12, 10, 1, TileKind::Park);
+    try_build(w, 26, 8, 1, 1, 1, TileKind::FireHydrant);
 
     // Corridors: Highway, Avenue, Road
     let corridor_len = width.saturating_sub(16).min(220) as u16;
@@ -86,7 +95,18 @@ fn seed_starter_city(session: &mut Session) {
         try_build(w, 8, 72, corridor_len, 4, 1, TileKind::Road);
     }
 
-    // ZoneR / ZoneC / ZoneI clusters
+    // Connect WaterPump to the main Avenue/Highway via vertical WaterPipe + WaterTower
+    if let Some((px, py)) = pump_pos {
+        let target_y = 58usize.min(height.saturating_sub(2));
+        if py > target_y {
+            try_build(w, px + 2, target_y, 1, (py - target_y) as u16, 1, TileKind::WaterPipe);
+        } else if py + 6 < 22 {
+            try_build(w, px + 2, py + 6, 1, (22 - (py + 6)) as u16, 1, TileKind::WaterPipe);
+        }
+    }
+    try_build(w, 20, 16, 4, 4, 1, TileKind::WaterTower);
+
+    // ZoneR / ZoneC / ZoneI clusters directly touching Highway (y=34) and Avenue (y=58)
     let mut x = 8usize;
     let mut idx = 0usize;
     while x + 16 < width.min(228) {
@@ -96,21 +116,22 @@ fn seed_starter_city(session: &mut Session) {
             _ => TileKind::ZoneI,
         };
         let floors = match kind {
-            TileKind::ZoneR => (2 + (idx % 6) as u8).min(8),
-            TileKind::ZoneC => (2 + (idx % 4) as u8).min(6),
+            TileKind::ZoneR => (2 + (idx % 4) as u8).min(6),
+            TileKind::ZoneC => (2 + (idx % 3) as u8).min(5),
             _ => 2,
         };
-        try_build(w, x, 36, 12, 12, floors, kind);
-        try_build(w, x, 60, 10, 10, floors, kind);
+        try_build(w, x, 34, 12, 12, floors, kind);
+        try_build(w, x, 58, 10, 10, floors, kind);
         if idx % 3 == 0 {
-            try_build(w, x + 12, 36, 1, 1, 1, TileKind::FireHydrant);
+            try_build(w, x + 12, 34, 1, 1, 1, TileKind::FireHydrant);
         }
         x += 16;
         idx += 1;
     }
 
-    // PowerLine connecting PowerPlant to corridors/zones
-    try_build(w, 8, 20, 1, 16, 1, TileKind::PowerLine);
+    // Connect PowerPlant (8,8..20) to Highway-side zones (y=34) via PowerLine + Substation
+    try_build(w, 14, 20, 1, 2, 1, TileKind::PowerLine);
+    try_build(w, 8, 46, 4, 4, 1, TileKind::Substation);
 
     w.step(10);
 }
@@ -363,6 +384,11 @@ fn main() {
                     summary: session.get_summary(),
                 };
                 let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
+                write_response(&mut stream, "200 OK", "application/json", json.as_bytes());
+            }
+            ("GET", "/api/summary") => {
+                let json = serde_json::to_string(&session.get_summary())
+                    .unwrap_or_else(|_| "{}".to_string());
                 write_response(&mut stream, "200 OK", "application/json", json.as_bytes());
             }
             ("GET", "/api/building") => {
