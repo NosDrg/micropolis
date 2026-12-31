@@ -283,39 +283,107 @@ pub fn seed_dense_city(width: usize, height: usize, seed: u64) -> World {
 }
 
 struct BenchResult {
-    map: String,
+    scenario: String,
     buildings: usize,
     ticks: u64,
-    total_ms: f64,
-    ms_per_tick: f64,
+    avg_ms: f64,
+    p50_ms: f64,
+    p95_ms: f64,
+    p99_ms: f64,
+    max_ms: f64,
     ticks_per_sec: f64,
     residents: u32,
-    funds: i64,
     avg_congestion: u8,
     timings: StepTimings,
 }
 
-fn run_scenario(size: usize, seed: u64, warmup: u32, ticks: u64) -> BenchResult {
+fn percentile_ms(sorted_ns: &[u64], pct: f64) -> f64 {
+    if sorted_ns.is_empty() {
+        return 0.0;
+    }
+    let rank = ((pct / 100.0) * (sorted_ns.len() as f64)).ceil() as usize;
+    let idx = rank.saturating_sub(1).min(sorted_ns.len() - 1);
+    (sorted_ns[idx] as f64) / 1_000_000.0
+}
+
+fn inject_disaster(w: &mut World) {
+    // 1. Power Deficit: deterministically bulldoze ~40% of PowerPlants by building_id
+    let mut plants: Vec<(u32, usize, usize)> = w
+        .buildings
+        .iter()
+        .filter(|b| b.kind == TileKind::PowerPlant)
+        .map(|b| (b.id, b.x, b.y))
+        .collect();
+    plants.sort_unstable_by_key(|p| p.0);
+    for (i, &(_, x, y)) in plants.iter().enumerate() {
+        if i % 5 == 0 || i % 5 == 2 {
+            let _ = w.apply_command(Command::Bulldoze { x, y });
+        }
+    }
+
+    // 2. Active Fires: ignite 10 deterministic zone buildings spread across districts
+    let mut flammable: Vec<(u32, usize, usize)> = w
+        .buildings
+        .iter()
+        .filter(|b| matches!(b.kind, TileKind::ZoneR | TileKind::ZoneC | TileKind::ZoneI))
+        .map(|b| (b.id, b.x, b.y))
+        .collect();
+    flammable.sort_unstable_by_key(|b| b.0);
+    let step = (flammable.len() / 10).max(1);
+    let mut ignited = 0usize;
+    let mut idx = 0usize;
+    while ignited < 10 && idx < flammable.len() {
+        let (_, x, y) = flammable[idx];
+        let _ = w.ignite(x, y, 75);
+        ignited += 1;
+        idx += step;
+    }
+
+    // 3. Heavy Rain / Flood Pressure + wind
+    w.rain_intensity = 4;
+    w.set_wind(1, 0);
+}
+
+fn run_scenario(
+    scenario: &str,
+    size: usize,
+    seed: u64,
+    warmup: u32,
+    ticks: u64,
+    disaster: bool,
+) -> BenchResult {
     let mut w = seed_dense_city(size, size, seed);
     w.step(warmup);
+    if disaster {
+        inject_disaster(&mut w);
+    }
 
     let mut timings = StepTimings::default();
+    let mut per_tick_ns = Vec::with_capacity(ticks as usize);
     let start = Instant::now();
     for _ in 0..ticks {
-        timings.add_assign(w.step_profiled());
+        let t0 = Instant::now();
+        let st = w.step_profiled();
+        let dt_ns = t0.elapsed().as_nanos() as u64;
+        timings.add_assign(st);
+        per_tick_ns.push(dt_ns);
     }
     let elapsed = start.elapsed();
 
+    per_tick_ns.sort_unstable();
     let total_ms = elapsed.as_secs_f64() * 1000.0;
+    let avg_ms = total_ms / (ticks.max(1) as f64);
     BenchResult {
-        map: format!("{size}x{size}"),
+        scenario: scenario.to_string(),
         buildings: w.buildings.len(),
         ticks,
-        total_ms,
-        ms_per_tick: total_ms / (ticks.max(1) as f64),
+        avg_ms,
+        p50_ms: percentile_ms(&per_tick_ns, 50.0),
+        p95_ms: percentile_ms(&per_tick_ns, 95.0),
+        p99_ms: percentile_ms(&per_tick_ns, 99.0),
+        max_ms: percentile_ms(&per_tick_ns, 100.0),
         ticks_per_sec: (ticks as f64) / elapsed.as_secs_f64().max(1e-9),
         residents: w.residents,
-        funds: w.funds,
         avg_congestion: w.avg_congestion,
         timings,
     }
@@ -335,7 +403,7 @@ fn print_breakdown(r: &BenchResult) {
         ("TOTAL", r.timings.total_ns()),
     ];
 
-    println!("\nPer-System Breakdown ({}, {} ticks):", r.map, r.ticks);
+    println!("\nPer-System Breakdown ({}, {} ticks):", r.scenario, r.ticks);
     println!(
         "{:<14} {:>14} {:>14} {:>10}",
         "System", "Avg (ms/tick)", "Avg (us/tick)", "% of tick"
@@ -350,39 +418,47 @@ fn print_breakdown(r: &BenchResult) {
 
 fn main() {
     let ticks_override = parse_ticks_override();
-    let scenarios = [(256usize, 50u32, 300u64), (1024usize, 20u32, 100u64)];
+    let scenarios = [
+        ("256x256", 256usize, 50u32, 300u64, false),
+        ("1024x1024 Normal", 1024usize, 20u32, 100u64, false),
+        ("1024x1024 Disaster", 1024usize, 20u32, 100u64, true),
+    ];
 
     let results: Vec<BenchResult> = scenarios
         .iter()
-        .map(|&(size, warmup, default_ticks)| {
+        .map(|&(name, size, warmup, default_ticks, disaster)| {
             let ticks = ticks_override.unwrap_or(default_ticks);
-            run_scenario(size, 42, warmup, ticks)
+            run_scenario(name, size, 42, warmup, ticks, disaster)
         })
         .collect();
 
     println!(
-        "{:<10} {:>9} {:>6} {:>11} {:>9} {:>10} {:>10} {:>10} {:>13}",
-        "Map",
+        "{:<19} {:>9} {:>6} {:>8} {:>8} {:>8} {:>8} {:>8} {:>10} {:>10} {:>13}",
+        "Scenario",
         "Buildings",
         "Ticks",
-        "Total (ms)",
-        "ms/tick",
+        "Avg (ms)",
+        "P50 (ms)",
+        "P95 (ms)",
+        "P99 (ms)",
+        "Max (ms)",
         "ticks/sec",
         "Residents",
-        "Funds",
         "AvgCongestion"
     );
     for r in &results {
         println!(
-            "{:<10} {:>9} {:>6} {:>11.2} {:>9.3} {:>10.1} {:>10} {:>10} {:>13}",
-            r.map,
+            "{:<19} {:>9} {:>6} {:>8.3} {:>8.3} {:>8.3} {:>8.3} {:>8.3} {:>10.1} {:>10} {:>13}",
+            r.scenario,
             r.buildings,
             r.ticks,
-            r.total_ms,
-            r.ms_per_tick,
+            r.avg_ms,
+            r.p50_ms,
+            r.p95_ms,
+            r.p99_ms,
+            r.max_ms,
             r.ticks_per_sec,
             r.residents,
-            r.funds,
             r.avg_congestion
         );
     }
@@ -391,19 +467,19 @@ fn main() {
         print_breakdown(r);
     }
 
-    // Verify 1024x1024 stress scenario invariants
+    // Verify 1024x1024 Normal stress scenario invariants
     let large = results
         .iter()
-        .find(|r| r.map == "1024x1024")
-        .expect("1024x1024 scenario missing");
+        .find(|r| r.scenario == "1024x1024 Normal")
+        .expect("1024x1024 Normal scenario missing");
     assert!(
         large.buildings >= 500,
-        "expected >= 500 buildings on 1024x1024, got {}",
+        "expected >= 500 buildings on 1024x1024 Normal, got {}",
         large.buildings
     );
     assert!(
         large.residents > 0,
-        "expected residents > 0 on 1024x1024, got {}",
+        "expected residents > 0 on 1024x1024 Normal, got {}",
         large.residents
     );
 }
