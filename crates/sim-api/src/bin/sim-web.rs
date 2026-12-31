@@ -1,0 +1,351 @@
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+
+use serde::Serialize;
+use sim_api::{CitySummary, Command, Session, TileKind, WorldSnapshot, CHUNK_SIZE};
+
+#[derive(Serialize)]
+struct TerrainResponse {
+    width: usize,
+    height: usize,
+    chunk_size: usize,
+    coarse_w: usize,
+    coarse_h: usize,
+    elevations: Vec<u8>,
+    water_mask: Vec<u8>,
+    water_runs: Vec<[usize; 3]>,
+}
+
+#[derive(Serialize)]
+struct SnapshotResponse {
+    snapshot: WorldSnapshot,
+    summary: CitySummary,
+}
+
+#[derive(Serialize)]
+struct CommandResponse {
+    ok: bool,
+    error: Option<String>,
+    snapshot: WorldSnapshot,
+    summary: CitySummary,
+}
+
+fn seed_starter_city(session: &mut Session) {
+    let w = &mut session.world;
+    let (width, height) = (w.width, w.height);
+    w.funds = 2_000_000;
+
+    let try_build = |w: &mut sim_api::World,
+                     x: usize,
+                     y: usize,
+                     bw: u16,
+                     bh: u16,
+                     floors: u8,
+                     kind: TileKind| {
+        let _ = w.apply_command(Command::Build {
+            x,
+            y,
+            w: bw,
+            h: bh,
+            floors,
+            kind,
+        });
+    };
+
+    // Place a WaterPump (6x6) adjacent to the river
+    'pump: for y in 0..height.saturating_sub(8) {
+        for x in 0..width.saturating_sub(8) {
+            if w.get_tile(x, y).is_some_and(|t| t.kind == TileKind::Empty)
+                && y + 6 < height
+                && w.get_tile(x, y + 6)
+                    .is_some_and(|t| t.kind == TileKind::Water)
+            {
+                try_build(w, x, y, 6, 6, 1, TileKind::WaterPump);
+                if w.get_tile(x, y)
+                    .is_some_and(|t| t.kind == TileKind::WaterPump)
+                {
+                    break 'pump;
+                }
+            }
+        }
+    }
+
+    // Core utilities & civic services
+    try_build(w, 8, 8, 12, 12, 1, TileKind::PowerPlant);
+    try_build(w, 22, 8, 4, 4, 1, TileKind::WaterTower);
+    try_build(w, 28, 8, 8, 8, 2, TileKind::School);
+    try_build(w, 38, 8, 8, 8, 2, TileKind::FireStation);
+    try_build(w, 48, 8, 12, 10, 1, TileKind::Park);
+    try_build(w, 20, 8, 1, 1, 1, TileKind::FireHydrant);
+
+    // Corridors: Highway, Avenue, Road
+    let corridor_len = width.saturating_sub(16).min(220) as u16;
+    if corridor_len >= 48 {
+        try_build(w, 8, 22, corridor_len, 12, 1, TileKind::Highway);
+        try_build(w, 8, 50, corridor_len, 8, 1, TileKind::Avenue);
+        try_build(w, 8, 72, corridor_len, 4, 1, TileKind::Road);
+    }
+
+    // ZoneR / ZoneC / ZoneI clusters
+    let mut x = 8usize;
+    let mut idx = 0usize;
+    while x + 16 < width.min(228) {
+        let kind = match idx % 4 {
+            0 | 1 => TileKind::ZoneR,
+            2 => TileKind::ZoneC,
+            _ => TileKind::ZoneI,
+        };
+        let floors = match kind {
+            TileKind::ZoneR => (2 + (idx % 6) as u8).min(8),
+            TileKind::ZoneC => (2 + (idx % 4) as u8).min(6),
+            _ => 2,
+        };
+        try_build(w, x, 36, 12, 12, floors, kind);
+        try_build(w, x, 60, 10, 10, floors, kind);
+        if idx % 3 == 0 {
+            try_build(w, x + 12, 36, 1, 1, 1, TileKind::FireHydrant);
+        }
+        x += 16;
+        idx += 1;
+    }
+
+    // PowerLine connecting PowerPlant to corridors/zones
+    try_build(w, 8, 20, 1, 16, 1, TileKind::PowerLine);
+
+    w.step(10);
+}
+
+fn build_terrain_json(session: &Session) -> String {
+    let w = &session.world;
+    let (width, height) = (w.width, w.height);
+    let (cw, ch) = (w.coarse.width, w.coarse.height);
+    let mut elevations = vec![0u8; cw * ch];
+    let mut water_mask = vec![0u8; cw * ch];
+
+    for cy in 0..ch {
+        let y0 = cy * CHUNK_SIZE;
+        let y1 = (y0 + CHUNK_SIZE).min(height);
+        for cx in 0..cw {
+            let x0 = cx * CHUNK_SIZE;
+            let x1 = (x0 + CHUNK_SIZE).min(width);
+            let mut sum = 0u32;
+            let mut cnt = 0u32;
+            let mut has_water = false;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let t = w.tiles[y * width + x];
+                    sum += t.elevation as u32;
+                    cnt += 1;
+                    if t.kind == TileKind::Water {
+                        has_water = true;
+                    }
+                }
+            }
+            let ci = cy * cw + cx;
+            elevations[ci] = (sum / cnt.max(1)) as u8;
+            water_mask[ci] = if has_water { 1 } else { 0 };
+        }
+    }
+
+    // Run-length encode exact Water tiles per row [y, x_start, x_end_exclusive]
+    let mut water_runs = Vec::new();
+    for y in 0..height {
+        let mut x = 0;
+        while x < width {
+            if w.tiles[y * width + x].kind == TileKind::Water {
+                let x0 = x;
+                while x < width && w.tiles[y * width + x].kind == TileKind::Water {
+                    x += 1;
+                }
+                water_runs.push([y, x0, x]);
+            } else {
+                x += 1;
+            }
+        }
+    }
+
+    let resp = TerrainResponse {
+        width,
+        height,
+        chunk_size: CHUNK_SIZE,
+        coarse_w: cw,
+        coarse_h: ch,
+        elevations,
+        water_mask,
+        water_runs,
+    };
+    serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string())
+}
+
+fn write_response(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) {
+    let header = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(header.as_bytes());
+    let _ = stream.write_all(body);
+    let _ = stream.flush();
+}
+
+fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, String)> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 2048];
+    let header_end;
+    loop {
+        let n = stream.read(&mut tmp).ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = pos + 4;
+            break;
+        }
+        if buf.len() > 65_536 {
+            return None;
+        }
+    }
+
+    let header_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let mut lines = header_str.lines();
+    let first_line = lines.next()?;
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let path = parts.next()?.to_string();
+
+    let mut content_length = 0usize;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+
+    let mut body = buf[header_end..].to_vec();
+    while body.len() < content_length {
+        let n = stream.read(&mut tmp).ok()?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&tmp[..n]);
+    }
+    body.truncate(content_length);
+    let body_str = String::from_utf8_lossy(&body).to_string();
+    Some((method, path, body_str))
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mut width: usize = 256;
+    let mut height: usize = 256;
+    let mut seed: u64 = 42;
+    let mut port: u16 = 8080;
+    let mut empty = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--width" => {
+                i += 1;
+                width = args
+                    .get(i)
+                    .and_then(|s| s.parse().ok())
+                    .expect("--width requires usize");
+            }
+            "--height" => {
+                i += 1;
+                height = args
+                    .get(i)
+                    .and_then(|s| s.parse().ok())
+                    .expect("--height requires usize");
+            }
+            "--seed" => {
+                i += 1;
+                seed = args
+                    .get(i)
+                    .and_then(|s| s.parse().ok())
+                    .expect("--seed requires u64");
+            }
+            "--port" => {
+                i += 1;
+                port = args
+                    .get(i)
+                    .and_then(|s| s.parse().ok())
+                    .expect("--port requires u16");
+            }
+            "--empty" => {
+                empty = true;
+            }
+            other => {
+                eprintln!("unknown argument: {other}");
+                std::process::exit(2);
+            }
+        }
+        i += 1;
+    }
+
+    let mut session = Session::with_terrain(width, height, seed);
+    if !empty {
+        seed_starter_city(&mut session);
+    }
+
+    let terrain_json = build_terrain_json(&session);
+    let index_html = include_str!("../../../../web/index.html");
+
+    let listener =
+        TcpListener::bind(("127.0.0.1", port)).expect("failed to bind 127.0.0.1:<port>");
+    println!("Listening on http://127.0.0.1:{port}");
+
+    for stream in listener.incoming() {
+        let Ok(mut stream) = stream else {
+            continue;
+        };
+        let Some((method, path, body)) = read_http_request(&mut stream) else {
+            continue;
+        };
+        match (method.as_str(), path.as_str()) {
+            ("GET", "/") | ("GET", "/index.html") => {
+                write_response(
+                    &mut stream,
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    index_html.as_bytes(),
+                );
+            }
+            ("GET", "/api/terrain") => {
+                write_response(
+                    &mut stream,
+                    "200 OK",
+                    "application/json",
+                    terrain_json.as_bytes(),
+                );
+            }
+            ("GET", "/api/snapshot") => {
+                let resp = SnapshotResponse {
+                    snapshot: session.get_snapshot(),
+                    summary: session.get_summary(),
+                };
+                let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
+                write_response(&mut stream, "200 OK", "application/json", json.as_bytes());
+            }
+            ("POST", "/api/command") => {
+                let (ok, error) = match session.apply_json_command(&body) {
+                    Ok(_) => (true, None),
+                    Err(e) => (false, Some(e)),
+                };
+                let resp = CommandResponse {
+                    ok,
+                    error,
+                    snapshot: session.get_snapshot(),
+                    summary: session.get_summary(),
+                };
+                let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
+                write_response(&mut stream, "200 OK", "application/json", json.as_bytes());
+            }
+            _ => {
+                write_response(&mut stream, "404 Not Found", "text/plain", b"Not Found");
+            }
+        }
+    }
+}

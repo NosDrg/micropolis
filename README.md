@@ -40,6 +40,12 @@ Run the headless release benchmark (`256x256` and `1024x1024` populated v3 maps)
 cargo run --release -p sim-core --example bench_headless
 ```
 
+Launch the local HTTP Canvas 2D visualizer (`sim-web`):
+
+```bash
+cargo run --release -p sim-api --bin sim-web -- --width 256 --height 256
+```
+
 ### Headless CLI (`sim-cli`)
 
 `sim-cli` reads NDJSON commands (single `Command` or JSON array per line) from `stdin` or `--input`, and emits `CitySummary` JSON lines to `stdout`.
