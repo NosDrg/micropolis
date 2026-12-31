@@ -479,6 +479,40 @@ fn main() {
                 let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
                 write_response(&mut stream, "200 OK", "application/json", json.as_bytes());
             }
+            ("GET", r) if r.starts_with("/assets/") => {
+                let rel = &r["/assets/".len()..];
+                if rel.is_empty()
+                    || rel.starts_with('/')
+                    || rel.contains("..")
+                    || rel.contains('\\')
+                    || rel.contains('\0')
+                {
+                    write_response(&mut stream, "400 Bad Request", "text/plain", b"Invalid asset path");
+                    continue;
+                }
+                let file_path = std::path::Path::new("web/assets").join(rel);
+                match std::fs::read(&file_path) {
+                    Ok(bytes) => {
+                        let content_type = if rel.ends_with(".glb") {
+                            "model/gltf-binary"
+                        } else if rel.ends_with(".png") {
+                            "image/png"
+                        } else {
+                            "application/octet-stream"
+                        };
+                        write_response_with_extra(
+                            &mut stream,
+                            "200 OK",
+                            content_type,
+                            "Cache-Control: public, max-age=3600\r\n",
+                            &bytes,
+                        );
+                    }
+                    Err(_) => {
+                        write_response(&mut stream, "404 Not Found", "text/plain", b"Asset Not Found");
+                    }
+                }
+            }
             _ => {
                 write_response(&mut stream, "404 Not Found", "text/plain", b"Not Found");
             }

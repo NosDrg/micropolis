@@ -507,12 +507,18 @@ let activeAlerts = { fire: [], unpowered: [], unwatered: [], damaged: [], traffi
 let alertCycleIndex = { fire: 0, unpowered: 0, unwatered: 0, damaged: 0 };
 let pulseTarget = null;
 let viewMode = '2d';
-let THREE_MOD = null, OrbitControls_MOD = null;
+let THREE_MOD = null, OrbitControls_MOD = null, GLTFLoader_MOD = null;
 let renderer3d = null, scene3d = null, camera3d = null, controls3d = null;
-let terrainGroup3d = null, buildingsMesh3d = null, buildingsCapacity3d = 0;
-let instanceBuildingIds = [], raf3d = null;
+let terrainGroup3d = null, buildingsGroup3d = null;
+let pickableMeshes3d = [], loadedGLBs = {}, glbsLoading = false;
+let raf3d = null;
 let down3dX = 0, down3dY = 0;
 const ELEV_SCALE_3D = 2.2;
+const GLB_KEYS = [
+  'zone_r', 'zone_r_high', 'zone_c', 'zone_i', 'power_plant', 'power_line',
+  'substation', 'water_pump', 'water_tower', 'hospital', 'school',
+  'fire_station', 'garbage', 'park', 'road', 'highway', 'bridge'
+];
 
 const canvas = document.getElementById('map');
 const ctx = canvas.getContext('2d');
@@ -1845,19 +1851,88 @@ function buildingHeight3D(b) {
 }
 
 async function ensureThreeLoaded() {
-  if (THREE_MOD && OrbitControls_MOD) return true;
+  if (THREE_MOD && OrbitControls_MOD && GLTFLoader_MOD) return true;
   try {
-    const [three, controls] = await Promise.all([
+    const [three, controls, gltf] = await Promise.all([
       import('three'),
-      import('three/addons/controls/OrbitControls.js')
+      import('three/addons/controls/OrbitControls.js'),
+      import('three/addons/loaders/GLTFLoader.js')
     ]);
     THREE_MOD = three;
     OrbitControls_MOD = controls.OrbitControls;
+    GLTFLoader_MOD = gltf.GLTFLoader;
     return true;
   } catch (e) {
     showToast('3D mode unavailable (failed to load Three.js)', 'err');
     return false;
   }
+}
+
+function modelKeyForBuilding(b) {
+  switch (b.kind) {
+    case 'ZoneR': return b.floors >= 3 ? 'zone_r_high' : 'zone_r';
+    case 'ZoneC': return 'zone_c';
+    case 'ZoneI': return 'zone_i';
+    case 'PowerPlant': return 'power_plant';
+    case 'PowerLine': return 'power_line';
+    case 'Substation': return 'substation';
+    case 'WaterPump': return 'water_pump';
+    case 'WaterTower': return 'water_tower';
+    case 'Hospital': return 'hospital';
+    case 'School': return 'school';
+    case 'FireStation': return 'fire_station';
+    case 'GarbageFacility': return 'garbage';
+    case 'Park': return 'park';
+    case 'Road':
+    case 'Avenue': return 'road';
+    case 'Highway': return 'highway';
+    case 'Bridge': return 'bridge';
+    default: return null;
+  }
+}
+
+async function loadGLBModelsOnce() {
+  if (glbsLoading || !THREE_MOD || !GLTFLoader_MOD) return;
+  glbsLoading = true;
+  const THREE = THREE_MOD;
+  const loader = new GLTFLoader_MOD();
+
+  const tasks = GLB_KEYS.map(key => new Promise((resolve, reject) => {
+    loader.load(
+      `/assets/models/${key}.glb`,
+      gltf => {
+        gltf.scene.updateMatrixWorld(true);
+        const box = new THREE.Box3().setFromObject(gltf.scene);
+        const size = new THREE.Vector3();
+        const center = new THREE.Vector3();
+        box.getSize(size);
+        box.getCenter(center);
+        const sx = Math.max(0.001, size.x);
+        const sy = Math.max(0.001, size.y);
+        const sz = Math.max(0.001, size.z);
+        const minY = box.min.y;
+
+        const parts = [];
+        gltf.scene.traverse(node => {
+          if (node.isMesh && node.geometry) {
+            const geo = node.geometry.clone();
+            geo.applyMatrix4(node.matrixWorld);
+            geo.translate(-center.x, -minY, -center.z);
+            geo.scale(1 / sx, 1 / sy, 1 / sz);
+            const mat = Array.isArray(node.material) ? node.material[0].clone() : node.material.clone();
+            parts.push({ geo, mat });
+          }
+        });
+        if (parts.length > 0) loadedGLBs[key] = parts;
+        resolve(key);
+      },
+      undefined,
+      err => reject(err)
+    );
+  }));
+
+  await Promise.allSettled(tasks);
+  if (scene3d && snapshot) sync3DBuildings();
 }
 
 function init3DScene() {
@@ -1888,22 +1963,23 @@ function init3DScene() {
   sun.position.set(maxDim * 0.6, maxDim * 0.9, maxDim * 0.4);
   scene3d.add(sun);
 
-  // Raycast click to inspect building in 3D
+  // Raycast click to inspect building in 3D across all active InstancedMeshes
   renderer3d.domElement.addEventListener('mousedown', e => {
     down3dX = e.clientX; down3dY = e.clientY;
   });
   renderer3d.domElement.addEventListener('mouseup', e => {
     if (e.button !== 0 || Math.hypot(e.clientX - down3dX, e.clientY - down3dY) >= 5) return;
-    if (!buildingsMesh3d || !snapshot) return;
+    if (!pickableMeshes3d.length || !snapshot) return;
     const ndc = new THREE.Vector2(
       (e.clientX / viewW) * 2 - 1,
       -(e.clientY / viewH) * 2 + 1
     );
     const raycaster = new THREE.Raycaster();
     raycaster.setFromCamera(ndc, camera3d);
-    const hits = raycaster.intersectObject(buildingsMesh3d, false);
+    const hits = raycaster.intersectObjects(pickableMeshes3d, false);
     if (hits.length > 0 && hits[0].instanceId !== undefined) {
-      const bid = instanceBuildingIds[hits[0].instanceId];
+      const ids = hits[0].object.userData.buildingIds;
+      const bid = ids ? ids[hits[0].instanceId] : undefined;
       if (bid !== undefined) {
         selectedId = bid;
         selectedDiag = null;
@@ -1915,8 +1991,11 @@ function init3DScene() {
     }
   });
 
+  buildingsGroup3d = new THREE.Group();
+  scene3d.add(buildingsGroup3d);
   rebuild3DTerrain();
   sync3DBuildings();
+  loadGLBModelsOnce();
 }
 
 function rebuild3DTerrain() {
@@ -1985,59 +2064,99 @@ function rebuild3DTerrain() {
 }
 
 function sync3DBuildings() {
-  if (!scene3d || !snapshot || !THREE_MOD) return;
+  if (!scene3d || !buildingsGroup3d || !snapshot || !THREE_MOD) return;
   const THREE = THREE_MOD;
-  const list = snapshot.buildings;
-  const count = list.length;
 
-  if (!buildingsMesh3d || count > buildingsCapacity3d) {
-    if (buildingsMesh3d) {
-      scene3d.remove(buildingsMesh3d);
-      buildingsMesh3d.geometry.dispose();
-      buildingsMesh3d.material.dispose();
-    }
-    buildingsCapacity3d = Math.max(256, count * 2);
-    const geo = new THREE.BoxGeometry(1, 1, 1);
-    const mat = new THREE.MeshStandardMaterial({ roughness: 0.65, metalness: 0.1 });
-    buildingsMesh3d = new THREE.InstancedMesh(geo, mat, buildingsCapacity3d);
-    buildingsMesh3d.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-    scene3d.add(buildingsMesh3d);
+  // Clear previous instanced meshes (keep cached GLB geometries/materials alive)
+  while (buildingsGroup3d.children.length > 0) {
+    const child = buildingsGroup3d.children.pop();
+    if (child.userData && child.userData.disposeGeo && child.geometry) child.geometry.dispose();
+    if (child.userData && child.userData.disposeMat && child.material) child.material.dispose();
   }
+  pickableMeshes3d = [];
 
-  buildingsMesh3d.count = count;
-  instanceBuildingIds = new Array(count);
+  const groups = new Map();
+  for (const b of snapshot.buildings) {
+    const k = modelKeyForBuilding(b);
+    const bucket = (k && loadedGLBs[k]) ? k : '__box__';
+    if (!groups.has(bucket)) groups.set(bucket, []);
+    groups.get(bucket).push(b);
+  }
 
   const dummy = new THREE.Object3D();
   const color = new THREE.Color();
-  const warnTint = new THREE.Color('#7f1d1d');
-  const selTint = new THREE.Color('#ffffff');
+  const white = new THREE.Color('#ffffff');
+  const warnTint = new THREE.Color('#f87171');
+  const selTint = new THREE.Color('#bae6fd');
+  const boxWarn = new THREE.Color('#7f1d1d');
   const reqUtil = new Set(['ZoneR','ZoneC','ZoneI','School','FireStation','Hospital']);
 
-  for (let i = 0; i < count; i++) {
-    const b = list[i];
-    instanceBuildingIds[i] = b.id;
-    const h = buildingHeight3D(b);
-    const cx = b.x + b.w / 2;
-    const cz = b.y + b.h / 2;
-    const baseElev = sampleElevation3D(cx, cz);
+  for (const [key, items] of groups.entries()) {
+    const count = items.length;
+    const ids = items.map(b => b.id);
 
-    dummy.position.set(cx, baseElev + h / 2, cz);
-    dummy.scale.set(b.w, h, b.h);
-    dummy.updateMatrix();
-    buildingsMesh3d.setMatrixAt(i, dummy.matrix);
+    if (key === '__box__') {
+      const geo = new THREE.BoxGeometry(1, 1, 1);
+      const mat = new THREE.MeshStandardMaterial({ roughness: 0.65, metalness: 0.1 });
+      const mesh = new THREE.InstancedMesh(geo, mat, count);
+      mesh.userData = { buildingIds: ids, disposeGeo: true, disposeMat: true };
+      for (let i = 0; i < count; i++) {
+        const b = items[i];
+        const h = buildingHeight3D(b);
+        const cx = b.x + b.w / 2, cz = b.y + b.h / 2;
+        const baseElev = sampleElevation3D(cx, cz);
+        dummy.position.set(cx, baseElev + h / 2, cz);
+        dummy.rotation.set(0, 0, 0);
+        dummy.scale.set(b.w, h, b.h);
+        dummy.updateMatrix();
+        mesh.setMatrixAt(i, dummy.matrix);
 
-    color.set(COLORS[b.kind] || '#c9d1d9');
-    if (b.id === selectedId) {
-      color.lerp(selTint, 0.45);
-    } else if (b.damage > 0 || (reqUtil.has(b.kind) && (!b.powered || !b.watered))) {
-      color.lerp(warnTint, 0.45);
+        color.set(COLORS[b.kind] || '#c9d1d9');
+        if (b.id === selectedId) color.lerp(white, 0.45);
+        else if (b.damage > 0 || (reqUtil.has(b.kind) && (!b.powered || !b.watered))) color.lerp(boxWarn, 0.45);
+        mesh.setColorAt(i, color);
+      }
+      mesh.instanceMatrix.needsUpdate = true;
+      if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+      mesh.computeBoundingSphere();
+      buildingsGroup3d.add(mesh);
+      pickableMeshes3d.push(mesh);
+    } else {
+      const parts = loadedGLBs[key];
+      const matrices = new Array(count);
+      const tints = new Array(count);
+      for (let i = 0; i < count; i++) {
+        const b = items[i];
+        const h = buildingHeight3D(b);
+        const cx = b.x + b.w / 2, cz = b.y + b.h / 2;
+        const baseElev = sampleElevation3D(cx, cz);
+        dummy.position.set(cx, baseElev, cz);
+        dummy.rotation.set(0, 0, 0);
+        dummy.scale.set(b.w, h, b.h);
+        dummy.updateMatrix();
+        matrices[i] = dummy.matrix.clone();
+
+        const c = white.clone();
+        if (b.id === selectedId) c.copy(selTint);
+        else if (b.damage > 0 || (reqUtil.has(b.kind) && (!b.powered || !b.watered))) c.copy(warnTint);
+        tints[i] = c;
+      }
+
+      for (const part of parts) {
+        const mesh = new THREE.InstancedMesh(part.geo, part.mat, count);
+        mesh.userData = { buildingIds: ids, disposeGeo: false, disposeMat: false };
+        for (let i = 0; i < count; i++) {
+          mesh.setMatrixAt(i, matrices[i]);
+          mesh.setColorAt(i, tints[i]);
+        }
+        mesh.instanceMatrix.needsUpdate = true;
+        if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+        mesh.computeBoundingSphere();
+        buildingsGroup3d.add(mesh);
+        pickableMeshes3d.push(mesh);
+      }
     }
-    buildingsMesh3d.setColorAt(i, color);
   }
-
-  buildingsMesh3d.instanceMatrix.needsUpdate = true;
-  if (buildingsMesh3d.instanceColor) buildingsMesh3d.instanceColor.needsUpdate = true;
-  buildingsMesh3d.computeBoundingSphere();
 }
 
 function focus3DAt(wx, wy, dist = null) {
