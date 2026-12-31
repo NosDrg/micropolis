@@ -170,6 +170,34 @@
   .spark-meta { font-size: 10px; color: #8b949e; display: flex; justify-content: space-between; margin-bottom: 2px; }
   .spark-svg { width: 100%; height: 36px; display: block; background: #0d1117; border-radius: 4px; }
 
+  /* Alert Ticker (Top-Left below Top Bar) */
+  #alert-ticker {
+    position: fixed; top: 72px; left: 12px; z-index: 20;
+    display: flex; flex-wrap: wrap; gap: 6px; max-width: 440px;
+    pointer-events: none;
+  }
+  #alert-ticker > * { pointer-events: auto; }
+  .alert-pill {
+    padding: 5px 10px; border-radius: 999px; font-size: 11px; font-weight: 700;
+    display: inline-flex; align-items: center; gap: 5px; cursor: pointer;
+    background: rgba(13, 17, 23, 0.88); backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    border: 1px solid #30363d; color: #e6edf3;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+    transition: transform 0.1s, background 0.12s;
+  }
+  .alert-pill:hover { transform: translateY(-1px); background: rgba(33, 38, 45, 0.95); }
+  .alert-pill.sev-fire { border-color: #f85149; color: #ff7b72; }
+  .alert-pill.sev-power { border-color: #d29922; color: #facc15; }
+  .alert-pill.sev-water { border-color: #38bdf8; color: #7dd3fc; }
+  .alert-pill.sev-damage { border-color: #fb923c; color: #fdba74; }
+  .alert-pill.sev-traffic { border-color: #f85149; color: #fca5a5; }
+  .alert-pill.sev-ok { border-color: rgba(63,185,80,0.55); color: #3fb950; cursor: default; }
+  .alert-count {
+    font-size: 10px; padding: 1px 5px; border-radius: 999px;
+    background: rgba(255,255,255,0.12); color: #fff;
+  }
+
   /* Status hint & Toast */
   #minimap-wrap {
     position: fixed; bottom: 44px; left: 12px; z-index: 20;
@@ -280,6 +308,9 @@
       </div>
     </div>
   </header>
+
+  <!-- Alert Ticker -->
+  <div id="alert-ticker"></div>
 
   <!-- Right Drawer Toggle & Panel -->
   <button id="drawer-toggle" class="hud-panel" onclick="toggleDrawer()">Panel &lt;</button>
@@ -443,6 +474,10 @@ let toastTimer = null, taxDebounce = null, prevFunds = null, lastFundsDelta = 0;
 const MAX_HISTORY = 120;
 let metricHistory = [];
 const keysDown = new Set();
+let prevDamageById = new Map();
+let activeAlerts = { fire: [], unpowered: [], unwatered: [], damaged: [], traffic: false };
+let alertCycleIndex = { fire: 0, unpowered: 0, unwatered: 0, damaged: 0 };
+let pulseTarget = null;
 
 const canvas = document.getElementById('map');
 const ctx = canvas.getContext('2d');
@@ -865,6 +900,7 @@ async function init() {
   const data = await (await fetch('/api/snapshot')).json();
   snapshot = data.snapshot; summary = data.summary;
   recordMetrics(summary);
+  updateAlerts();
   resetView();
   updateHUD();
 }
@@ -927,6 +963,7 @@ async function postCommand(cmd, okMsg = null) {
     else if (okMsg) showToast(okMsg, 'ok');
     updateHUD();
     await Promise.all([refreshOverlay(), fetchSelectedDiagnostics()]);
+    updateAlerts();
     updateInspector();
     render();
   } finally {
@@ -971,9 +1008,12 @@ async function handleLoadFile(input) {
     snapshot = data.snapshot; summary = data.summary;
     selectedId = null; selectedDiag = null;
     prevFunds = null; lastFundsDelta = 0; metricHistory = [];
+    prevDamageById.clear();
+    alertCycleIndex = { fire: 0, unpowered: 0, unwatered: 0, damaged: 0 };
     recordMetrics(summary);
     updateHUD();
     await refreshOverlay();
+    updateAlerts();
     updateInspector();
     resetView();
     showToast(`Loaded ${file.name} (tick ${summary.tick})`, 'ok');
@@ -1019,6 +1059,123 @@ function setRciBar(id, val) {
     el.style.top = '50%';
     el.style.height = pct + '%';
   }
+}
+
+function updateAlerts() {
+  if (!snapshot || !summary) return;
+  const reqPower = new Set(['ZoneR','ZoneC','ZoneI','School','FireStation','Hospital','WaterPump','WaterTower','GarbageFacility']);
+  const reqWater = new Set(['ZoneR','ZoneC','ZoneI','School','FireStation','Hospital','FireHydrant']);
+
+  const fireTargets = [];
+  const unpowered = [];
+  const unwatered = [];
+  const damaged = [];
+
+  for (const b of snapshot.buildings) {
+    const prevDmg = prevDamageById.get(b.id) || 0;
+    if (b.damage > prevDmg) {
+      fireTargets.push({ b, delta: b.damage - prevDmg });
+    }
+    if (reqPower.has(b.kind) && !b.powered) unpowered.push(b);
+    if (reqWater.has(b.kind) && !b.watered) unwatered.push(b);
+    if (b.damage > 0) damaged.push(b);
+  }
+  prevDamageById.clear();
+  for (const b of snapshot.buildings) {
+    if (b.damage > 0) prevDamageById.set(b.id, b.damage);
+  }
+
+  fireTargets.sort((a, b) => b.delta - a.delta);
+  damaged.sort((a, b) => b.damage - a.damage);
+  const hasOverlayCong = overlayData && overlayData.layer === 'traffic' && overlayData.tiles.some(t => t[2] >= 120);
+  const heavyTraffic = summary.avg_congestion >= 80 || hasOverlayCong;
+
+  activeAlerts = {
+    fire: fireTargets.map(x => x.b),
+    unpowered,
+    unwatered,
+    damaged,
+    traffic: heavyTraffic
+  };
+
+  const ticker = document.getElementById('alert-ticker');
+  if (!ticker) return;
+  const pills = [];
+  if (summary.burning_tiles > 0 || activeAlerts.fire.length > 0) {
+    const cnt = summary.burning_tiles > 0 ? summary.burning_tiles : activeAlerts.fire.length;
+    pills.push(`<button class="alert-pill sev-fire" onclick="onAlertClick('fire')">🔥 Fire <span class="alert-count">${cnt}</span></button>`);
+  }
+  if (unpowered.length > 0) {
+    pills.push(`<button class="alert-pill sev-power" onclick="onAlertClick('unpowered')">⚡ Unpowered <span class="alert-count">${unpowered.length}</span></button>`);
+  }
+  if (unwatered.length > 0) {
+    pills.push(`<button class="alert-pill sev-water" onclick="onAlertClick('unwatered')">💧 Unwatered <span class="alert-count">${unwatered.length}</span></button>`);
+  }
+  if (damaged.length > 0) {
+    pills.push(`<button class="alert-pill sev-damage" onclick="onAlertClick('damaged')">🔧 Damaged <span class="alert-count">${damaged.length}</span></button>`);
+  }
+  if (heavyTraffic) {
+    pills.push(`<button class="alert-pill sev-traffic" onclick="onAlertClick('traffic')">🚗 Traffic <span class="alert-count">${summary.avg_congestion}%</span></button>`);
+  }
+
+  if (pills.length === 0) {
+    ticker.innerHTML = `<span class="alert-pill sev-ok">✓ City Stable</span>`;
+  } else {
+    ticker.innerHTML = pills.join('');
+  }
+}
+
+function jumpToWorld(wx, wy, targetBuildingId = null) {
+  if (zoom < 4) zoom = 4;
+  camX = viewW / 2 - wx * zoom;
+  camY = viewH / 2 - wy * zoom;
+  pulseTarget = { x: wx, y: wy, start: performance.now(), duration: 1500 };
+
+  if (targetBuildingId !== null) {
+    selectCategory('inspect');
+    selectedId = targetBuildingId;
+    selectedDiag = null;
+    toggleDrawer(true);
+    updateInspector();
+    fetchSelectedDiagnostics().then(() => updateInspector());
+  }
+  render();
+}
+
+async function onAlertClick(cat) {
+  if (cat === 'traffic') {
+    let data = overlayData && overlayData.layer === 'traffic' ? overlayData : null;
+    if (!data) {
+      try {
+        const res = await fetch('/api/overlay?layer=traffic');
+        if (res.ok) data = await res.json();
+      } catch (_) {}
+    }
+    if (data && data.tiles && data.tiles.length > 0) {
+      overlayData = data;
+      const sel = document.getElementById('heatmapSelect');
+      if (sel) { sel.value = 'traffic'; updateOverlayLegend('traffic'); }
+      let worst = data.tiles[0];
+      for (const t of data.tiles) {
+        if (t[2] > worst[2]) worst = t;
+      }
+      jumpToWorld(worst[0] + 0.5, worst[1] + 0.5, null);
+      showToast(`Peak congestion ${worst[2]}% at (${worst[0]}, ${worst[1]})`, 'err');
+    } else {
+      showToast('No active congested road tiles found', 'ok');
+    }
+    return;
+  }
+
+  let list = activeAlerts[cat] || [];
+  if (cat === 'fire' && list.length === 0) list = activeAlerts.damaged || [];
+  if (list.length === 0) return;
+
+  const idx = (alertCycleIndex[cat] || 0) % list.length;
+  alertCycleIndex[cat] = (idx + 1) % list.length;
+  const b = list[idx];
+  jumpToWorld(b.x + b.w / 2, b.y + b.h / 2, b.id);
+  showToast(`${b.kind} #${b.id} (${idx + 1}/${list.length})`, 'ok');
 }
 
 function updateHUD() {
@@ -1317,6 +1474,30 @@ function render() {
     ctx.fillText(pillText, px + pw / 2, py + ph / 2);
   }
 
+  // 6. Animated Target Pulse Highlight (1.5s)
+  if (pulseTarget) {
+    const elapsed = performance.now() - pulseTarget.start;
+    if (elapsed >= pulseTarget.duration) {
+      pulseTarget = null;
+    } else {
+      const t = elapsed / pulseTarget.duration;
+      const alpha = (1 - t) * 0.9;
+      const r = (4 + t * 24) / zoom;
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(pulseTarget.x, pulseTarget.y, r, 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(56, 189, 248, ${alpha.toFixed(3)})`;
+      ctx.lineWidth = Math.max(1, 3 / zoom);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(pulseTarget.x, pulseTarget.y, r * 0.55, 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(255, 255, 255, ${(alpha * 0.8).toFixed(3)})`;
+      ctx.lineWidth = Math.max(0.6, 1.5 / zoom);
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
   ctx.restore();
   renderMinimap();
 }
@@ -1491,6 +1672,8 @@ function panLoop(ts) {
       camY += (dy / len) * pxPerSec * dt;
       render();
     }
+  } else if (pulseTarget) {
+    render();
   }
   requestAnimationFrame(panLoop);
 }
