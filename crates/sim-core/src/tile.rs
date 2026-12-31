@@ -6,6 +6,7 @@ pub enum TileKind {
     Empty,
     Water,
     Road,
+    Avenue,
     PowerLine,
     PowerPlant,
     WaterPump,
@@ -32,6 +33,7 @@ pub struct Tile {
     pub water_pressure: u8,
     pub fire_intensity: u8,
     pub soil_moisture: u8,
+    pub congestion: u8,
 }
 
 pub fn is_service_active(tile: &Tile) -> bool {

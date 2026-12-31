@@ -8,6 +8,10 @@ use crate::world::World;
 
 pub const TRAFFIC_INTERVAL: u64 = 5;
 pub const CONGESTION_THRESHOLD: u8 = 10;
+pub const ROAD_CAPACITY: u32 = 20;
+pub const AVENUE_CAPACITY: u32 = 50;
+pub const BASE_COST_ROAD: u32 = 10;
+pub const BASE_COST_AVENUE: u32 = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Commuter {
@@ -43,16 +47,26 @@ impl PartialOrd for Node {
 }
 
 fn is_passable_road(tile: &crate::tile::Tile) -> bool {
-    tile.kind == TileKind::Road && tile.water_depth < crate::hydrology::ROAD_IMPASSABLE_THRESHOLD
+    matches!(tile.kind, TileKind::Road | TileKind::Avenue) && tile.water_depth < 15
 }
 
 fn road_step_cost(tile: &crate::tile::Tile) -> u32 {
+    let base = if tile.kind == TileKind::Avenue {
+        BASE_COST_AVENUE
+    } else {
+        BASE_COST_ROAD
+    };
+    let penalty = if tile.congestion > 50 {
+        ((tile.congestion as u32) - 50) / 5
+    } else {
+        0
+    };
     let flood_penalty = if tile.water_depth >= crate::hydrology::ROAD_SLOW_THRESHOLD {
         crate::hydrology::ROAD_FLOOD_PENALTY
     } else {
         0
     };
-    1 + tile.traffic as u32 + flood_penalty
+    base + penalty + flood_penalty
 }
 
 fn road_neighbors(world: &World, x: usize, y: usize) -> Vec<(usize, usize)> {
@@ -101,7 +115,7 @@ pub fn find_road_path(
     let heuristic = |x: usize, y: usize| -> u32 {
         goals
             .iter()
-            .map(|&g| manhattan((x, y), g))
+            .map(|&g| manhattan((x, y), g) * BASE_COST_AVENUE)
             .min()
             .unwrap_or(0)
     };
@@ -204,7 +218,7 @@ fn find_road_path_stamped(
     let heuristic = |x: usize, y: usize| -> u32 {
         goals
             .iter()
-            .map(|&g| manhattan((x, y), g))
+            .map(|&g| manhattan((x, y), g) * BASE_COST_AVENUE)
             .min()
             .unwrap_or(0)
     };
@@ -314,6 +328,10 @@ pub fn update_traffic(world: &mut World) {
         .collect();
 
     if homes.is_empty() || workplaces.is_empty() {
+        for tile in &mut world.tiles {
+            tile.congestion = 0;
+        }
+        world.avg_congestion = 0;
         return;
     }
 
@@ -355,4 +373,31 @@ pub fn update_traffic(world: &mut World) {
         }
         commuter.delay = delay;
     }
+
+    let mut cong_sum: u32 = 0;
+    let mut active_roads: u32 = 0;
+    for tile in &mut world.tiles {
+        match tile.kind {
+            TileKind::Road | TileKind::Avenue => {
+                let cap = if tile.kind == TileKind::Avenue {
+                    AVENUE_CAPACITY
+                } else {
+                    ROAD_CAPACITY
+                };
+                tile.congestion = (((tile.traffic as u32) * 100) / cap).min(200) as u8;
+                if tile.traffic > 0 {
+                    cong_sum += tile.congestion as u32;
+                    active_roads += 1;
+                }
+            }
+            _ => {
+                tile.congestion = 0;
+            }
+        }
+    }
+    world.avg_congestion = if active_roads == 0 {
+        0
+    } else {
+        (cong_sum / active_roads) as u8
+    };
 }

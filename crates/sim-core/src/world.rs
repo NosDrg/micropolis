@@ -57,6 +57,7 @@ pub struct World {
     pub r_demand: i16,
     pub c_demand: i16,
     pub i_demand: i16,
+    pub avg_congestion: u8,
     #[serde(skip)]
     pub(crate) scratch: ScratchBuffers,
 }
@@ -86,6 +87,7 @@ impl World {
             r_demand: 50,
             c_demand: 50,
             i_demand: 50,
+            avg_congestion: 0,
             scratch: ScratchBuffers::default(),
         }
     }

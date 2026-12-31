@@ -1111,4 +1111,73 @@ mod tests {
         fire::update_fire(&mut w_dry);
         assert!(w_dry.get_tile(1, 0).unwrap().fire_intensity > 0);
     }
+
+    #[test]
+    fn road_vs_avenue_capacity_and_congestion() {
+        let make_corridor = |road_kind: TileKind| {
+            let mut w = World::new(6, 2, 96);
+            for x in 0..6 {
+                w.apply_command(Command::Build { x, y: 1, kind: road_kind }).unwrap();
+            }
+            for x in 0..4 {
+                w.set_tile(x, 0, Tile { kind: TileKind::ZoneR, density: 5, ..Tile::default() })
+                    .unwrap();
+            }
+            w.apply_command(Command::Build { x: 5, y: 0, kind: TileKind::ZoneC }).unwrap();
+            w.step(5);
+            w
+        };
+
+        let w_road = make_corridor(TileKind::Road);
+        let w_ave = make_corridor(TileKind::Avenue);
+
+        let r_tile = w_road.get_tile(4, 1).unwrap();
+        let a_tile = w_ave.get_tile(4, 1).unwrap();
+        assert_eq!(r_tile.traffic, a_tile.traffic);
+        assert_eq!(r_tile.traffic, 20);
+        assert_eq!(r_tile.congestion, 100); // 20 * 100 / 20
+        assert_eq!(a_tile.congestion, 40); // 20 * 100 / 50
+        assert!(r_tile.congestion > a_tile.congestion);
+    }
+
+    #[test]
+    fn congestion_aware_astar_reroutes_to_bypass() {
+        let mut w = World::new(5, 3, 97);
+        // Short direct Road along y=1: (0,1)..=(4,1) with heavy pre-existing congestion (>= 150)
+        for x in 0..5 {
+            w.set_tile(
+                x,
+                1,
+                Tile {
+                    kind: TileKind::Road,
+                    congestion: if x > 0 && x < 4 { 180 } else { 0 },
+                    ..Tile::default()
+                },
+            )
+            .unwrap();
+        }
+        // Slightly longer uncongested Avenue bypass along y=2: (0,2)..=(4,2)
+        for x in 0..5 {
+            w.apply_command(Command::Build { x, y: 2, kind: TileKind::Avenue }).unwrap();
+        }
+
+        let path = traffic::find_road_path(&w, (0, 1), (4, 1)).expect("expected path");
+        assert!(
+            path.iter().any(|&(_, y)| y == 2),
+            "expected A* to reroute onto uncongested bypass, got {:?}",
+            path
+        );
+    }
+
+    #[test]
+    fn congested_road_generates_idling_pollution() {
+        let mut w = World::new(4, 1, 98);
+        w.set_tile(0, 0, Tile { kind: TileKind::Road, congestion: 90, ..Tile::default() }).unwrap();
+        w.set_tile(3, 0, Tile { kind: TileKind::Road, congestion: 20, ..Tile::default() }).unwrap();
+
+        systems::update_environment(&mut w);
+        assert!(w.get_tile(0, 0).unwrap().pollution >= 10);
+        assert_eq!(w.get_tile(3, 0).unwrap().pollution, 0);
+        assert!(w.get_tile(0, 0).unwrap().pollution > w.get_tile(3, 0).unwrap().pollution);
+    }
 }

@@ -54,6 +54,7 @@ fn is_water_conductive(kind: TileKind) -> bool {
         kind,
         TileKind::WaterPump
             | TileKind::Road
+            | TileKind::Avenue
             | TileKind::ZoneR
             | TileKind::ZoneC
             | TileKind::ZoneI
@@ -421,11 +422,16 @@ pub fn update_environment(world: &mut World) {
         for x in 0..w {
             let idx = y * w + x;
             let t = world.tiles[idx];
-            if t.kind == TileKind::Road && t.traffic > 15 {
-                world.tiles[idx].pollution = world.tiles[idx].pollution.saturating_add(5);
-                for (nx, ny) in neighbors(w, h, x, y) {
-                    let ni = ny * w + nx;
-                    world.tiles[ni].pollution = world.tiles[ni].pollution.saturating_add(5);
+            if matches!(t.kind, TileKind::Road | TileKind::Avenue) {
+                if t.traffic > 15 {
+                    world.tiles[idx].pollution = world.tiles[idx].pollution.saturating_add(5);
+                    for (nx, ny) in neighbors(w, h, x, y) {
+                        let ni = ny * w + nx;
+                        world.tiles[ni].pollution = world.tiles[ni].pollution.saturating_add(5);
+                    }
+                }
+                if t.congestion >= 80 {
+                    world.tiles[idx].pollution = world.tiles[idx].pollution.saturating_add(10);
                 }
             }
         }
@@ -628,7 +634,7 @@ pub fn update_zones_and_economy(world: &mut World) {
                 let mut max_traffic = 0u8;
                 for (nx, ny) in neighbors(w, h, x, y) {
                     let nt = world.tiles[ny * w + nx];
-                    if nt.kind == TileKind::Road {
+                    if matches!(nt.kind, TileKind::Road | TileKind::Avenue) {
                         has_road = true;
                         max_traffic = max_traffic.max(nt.traffic);
                     }
@@ -692,6 +698,7 @@ pub fn update_zones_and_economy(world: &mut World) {
                     base_tax += (t.density as i64 + 1) * 5;
                 }
                 TileKind::Road | TileKind::Park => upkeep += 1,
+                TileKind::Avenue => upkeep += 2,
                 TileKind::PowerPlant => upkeep += 15,
                 TileKind::WaterPump => upkeep += 10,
                 TileKind::FireStation => upkeep += 5,
@@ -787,6 +794,11 @@ pub fn update_zones_and_economy(world: &mut World) {
             let avg_lv = (lv_weighted / total_res as u64) as i32;
             let avg_pol = (pol_weighted / total_res as u64) as i32;
 
+            let congestion_penalty = if world.avg_congestion > 60 {
+                (((world.avg_congestion as i32) - 60) / 10).min(10)
+            } else {
+                0
+            };
             let score: i32 = 40
                 + (powered_pct * 15) / 100
                 + (watered_pct * 15) / 100
@@ -794,6 +806,7 @@ pub fn update_zones_and_economy(world: &mut World) {
                 + (edu_pct * 10) / 100
                 + (7 - world.tax_rate as i32) * 3
                 - (world.unemployment_rate as i32) / 3
+                - congestion_penalty
                 + (avg_lv - 50) / 5
                 - avg_pol / 5;
             world.happiness = score.clamp(0, 100) as u8;
