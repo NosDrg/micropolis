@@ -34,7 +34,7 @@ Run the full workspace test suite:
 cargo test --workspace
 ```
 
-Run the headless release benchmark (`256x256` and `1024x1024` populated v3 maps):
+Run the headless release benchmark (`256x256` and `1024x1024` populated v3 maps; optional `--ticks <N>` overrides measured ticks):
 
 ```bash
 cargo run --release -p sim-core --example bench_headless
