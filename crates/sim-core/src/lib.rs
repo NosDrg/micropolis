@@ -12,7 +12,7 @@ pub use command::Command;
 pub use tile::{Tile, TileKind};
 pub use traffic::Commuter;
 pub use weather::Season;
-pub use world::World;
+pub use world::{SaveFile, World, SAVE_VERSION};
 
 #[cfg(test)]
 mod tests {
@@ -737,9 +737,20 @@ mod tests {
         assert!(World::from_json("not valid json").is_err());
 
         let w = World::new(2, 2, 1);
-        let mut v: serde_json::Value = serde_json::from_str(&w.to_json().unwrap()).unwrap();
-        v["width"] = serde_json::json!(3);
+        let json = w.to_json().unwrap();
+        assert!(json.contains("\"version\":2"));
+
+        let mut v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        v["data"]["width"] = serde_json::json!(3);
         assert!(World::from_json(&v.to_string()).is_err());
+
+        let mut v_old: serde_json::Value = serde_json::from_str(&json).unwrap();
+        v_old["version"] = serde_json::json!(1);
+        assert!(World::from_json(&v_old.to_string()).is_err());
+
+        let mut v_future: serde_json::Value = serde_json::from_str(&json).unwrap();
+        v_future["version"] = serde_json::json!(99);
+        assert!(World::from_json(&v_future.to_string()).is_err());
     }
 
     #[test]

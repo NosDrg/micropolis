@@ -9,6 +9,13 @@ use crate::traffic::Commuter;
 use crate::weather::Season;
 
 pub const MAX_DEBT: i64 = 10_000;
+pub const SAVE_VERSION: u32 = 2;
+
+#[derive(Serialize, Deserialize)]
+pub struct SaveFile<T> {
+    pub version: u32,
+    pub data: T,
+}
 
 #[derive(Default)]
 pub(crate) struct ScratchBuffers {
@@ -168,11 +175,22 @@ impl World {
     }
 
     pub fn to_json(&self) -> Result<String, String> {
-        serde_json::to_string(self).map_err(|e| e.to_string())
+        let save = SaveFile {
+            version: SAVE_VERSION,
+            data: self,
+        };
+        serde_json::to_string(&save).map_err(|e| e.to_string())
     }
 
     pub fn from_json(json: &str) -> Result<Self, String> {
-        let world: Self = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        let save: SaveFile<Self> = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        if save.version != SAVE_VERSION {
+            return Err(format!(
+                "unsupported save version: {}, expected {}",
+                save.version, SAVE_VERSION
+            ));
+        }
+        let world = save.data;
         if world.tiles.len() != world.width.saturating_mul(world.height) {
             return Err(format!(
                 "tiles length {} does not match {}x{}",
