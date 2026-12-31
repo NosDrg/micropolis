@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
+use std::time::Instant;
 
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -32,6 +33,39 @@ impl CoarseGrid {
             pollution: vec![0; n],
             land_value: vec![crate::systems::BASE_LAND_VALUE; n],
         }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct StepTimings {
+    pub hydrology_ns: u64,
+    pub power_ns: u64,
+    pub water_ns: u64,
+    pub fire_ns: u64,
+    pub traffic_ns: u64,
+    pub environment_ns: u64,
+    pub economy_ns: u64,
+}
+
+impl StepTimings {
+    pub fn add_assign(&mut self, other: StepTimings) {
+        self.hydrology_ns = self.hydrology_ns.saturating_add(other.hydrology_ns);
+        self.power_ns = self.power_ns.saturating_add(other.power_ns);
+        self.water_ns = self.water_ns.saturating_add(other.water_ns);
+        self.fire_ns = self.fire_ns.saturating_add(other.fire_ns);
+        self.traffic_ns = self.traffic_ns.saturating_add(other.traffic_ns);
+        self.environment_ns = self.environment_ns.saturating_add(other.environment_ns);
+        self.economy_ns = self.economy_ns.saturating_add(other.economy_ns);
+    }
+
+    pub fn total_ns(&self) -> u64 {
+        self.hydrology_ns
+            .saturating_add(self.power_ns)
+            .saturating_add(self.water_ns)
+            .saturating_add(self.fire_ns)
+            .saturating_add(self.traffic_ns)
+            .saturating_add(self.environment_ns)
+            .saturating_add(self.economy_ns)
     }
 }
 
@@ -267,6 +301,38 @@ impl World {
             crate::traffic::update_traffic(self);
             crate::systems::update_environment(self);
             crate::systems::update_zones_and_economy(self);
+        }
+    }
+
+    pub fn step_profiled(&mut self) -> StepTimings {
+        self.tick += 1;
+        let _ = self.rng.gen::<u64>();
+
+        let t0 = Instant::now();
+        crate::weather::update_weather(self);
+        crate::hydrology::update_hydrology(self);
+        let t1 = Instant::now();
+        crate::systems::update_power(self);
+        let t2 = Instant::now();
+        crate::systems::update_water(self);
+        let t3 = Instant::now();
+        crate::fire::update_fire(self);
+        let t4 = Instant::now();
+        crate::traffic::update_traffic(self);
+        let t5 = Instant::now();
+        crate::systems::update_environment(self);
+        let t6 = Instant::now();
+        crate::systems::update_zones_and_economy(self);
+        let t7 = Instant::now();
+
+        StepTimings {
+            hydrology_ns: t1.duration_since(t0).as_nanos() as u64,
+            power_ns: t2.duration_since(t1).as_nanos() as u64,
+            water_ns: t3.duration_since(t2).as_nanos() as u64,
+            fire_ns: t4.duration_since(t3).as_nanos() as u64,
+            traffic_ns: t5.duration_since(t4).as_nanos() as u64,
+            environment_ns: t6.duration_since(t5).as_nanos() as u64,
+            economy_ns: t7.duration_since(t6).as_nanos() as u64,
         }
     }
 

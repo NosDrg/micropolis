@@ -6,7 +6,7 @@
 
 use std::time::Instant;
 
-use sim_core::{Command, TileKind, World};
+use sim_core::{Command, StepTimings, TileKind, World};
 
 fn parse_ticks_override() -> Option<u64> {
     let mut args = std::env::args().skip(1);
@@ -292,18 +292,17 @@ struct BenchResult {
     residents: u32,
     funds: i64,
     avg_congestion: u8,
+    timings: StepTimings,
 }
 
 fn run_scenario(size: usize, seed: u64, warmup: u32, ticks: u64) -> BenchResult {
     let mut w = seed_dense_city(size, size, seed);
     w.step(warmup);
 
+    let mut timings = StepTimings::default();
     let start = Instant::now();
-    let mut remaining = ticks;
-    while remaining > 0 {
-        let chunk = remaining.min(u32::MAX as u64) as u32;
-        w.step(chunk);
-        remaining -= chunk as u64;
+    for _ in 0..ticks {
+        timings.add_assign(w.step_profiled());
     }
     let elapsed = start.elapsed();
 
@@ -318,6 +317,34 @@ fn run_scenario(size: usize, seed: u64, warmup: u32, ticks: u64) -> BenchResult 
         residents: w.residents,
         funds: w.funds,
         avg_congestion: w.avg_congestion,
+        timings,
+    }
+}
+
+fn print_breakdown(r: &BenchResult) {
+    let ticks_f = r.ticks.max(1) as f64;
+    let total_ns = r.timings.total_ns().max(1) as f64;
+    let rows = [
+        ("hydrology", r.timings.hydrology_ns),
+        ("power", r.timings.power_ns),
+        ("water", r.timings.water_ns),
+        ("fire", r.timings.fire_ns),
+        ("traffic", r.timings.traffic_ns),
+        ("environment", r.timings.environment_ns),
+        ("economy", r.timings.economy_ns),
+        ("TOTAL", r.timings.total_ns()),
+    ];
+
+    println!("\nPer-System Breakdown ({}, {} ticks):", r.map, r.ticks);
+    println!(
+        "{:<14} {:>14} {:>14} {:>10}",
+        "System", "Avg (ms/tick)", "Avg (us/tick)", "% of tick"
+    );
+    for (name, ns) in rows {
+        let avg_ms = (ns as f64) / ticks_f / 1_000_000.0;
+        let avg_us = (ns as f64) / ticks_f / 1_000.0;
+        let pct = (ns as f64) * 100.0 / total_ns;
+        println!("{:<14} {:>14.3} {:>14.1} {:>9.1}%", name, avg_ms, avg_us, pct);
     }
 }
 
@@ -358,6 +385,10 @@ fn main() {
             r.funds,
             r.avg_congestion
         );
+    }
+
+    for r in &results {
+        print_breakdown(r);
     }
 
     // Verify 1024x1024 stress scenario invariants

@@ -17,7 +17,7 @@ pub use command::Command;
 pub use tile::{Tile, TileKind};
 pub use traffic::Commuter;
 pub use weather::Season;
-pub use world::{CoarseGrid, SaveFile, World, CHUNK_SIZE, SAVE_VERSION};
+pub use world::{CoarseGrid, SaveFile, StepTimings, World, CHUNK_SIZE, SAVE_VERSION};
 
 #[cfg(test)]
 mod tests {
@@ -956,5 +956,66 @@ mod tests {
             assert_eq!(a.water_pressure, b.water_pressure);
             assert_eq!(a.watered, b.watered);
         }
+    }
+
+    #[test]
+    fn step_profiled_matches_step_bit_for_bit() {
+        let setup = || {
+            let mut w = World::with_terrain(64, 64, 404);
+            w.funds = 1_000_000;
+            w.set_dynamic_weather(true);
+            w.apply_command(Command::Build {
+                x: 4,
+                y: 4,
+                w: 12,
+                h: 12,
+                floors: 1,
+                kind: TileKind::PowerPlant,
+            })
+            .unwrap();
+            w.apply_command(Command::Build {
+                x: 16,
+                y: 4,
+                w: 8,
+                h: 8,
+                floors: 3,
+                kind: TileKind::ZoneR,
+            })
+            .unwrap();
+            w.apply_command(Command::Build {
+                x: 32,
+                y: 4,
+                w: 8,
+                h: 8,
+                floors: 2,
+                kind: TileKind::ZoneC,
+            })
+            .unwrap();
+            w.apply_command(Command::Build {
+                x: 16,
+                y: 12,
+                w: 24,
+                h: 4,
+                floors: 1,
+                kind: TileKind::Road,
+            })
+            .unwrap();
+            w
+        };
+
+        let mut a = setup();
+        let mut b = setup();
+
+        a.step(20);
+        let mut acc = StepTimings::default();
+        for _ in 0..20 {
+            acc.add_assign(b.step_profiled());
+        }
+
+        assert_eq!(a.tick, b.tick);
+        assert_eq!(a.funds, b.funds);
+        assert_eq!(a.residents, b.residents);
+        assert_eq!(a.avg_congestion, b.avg_congestion);
+        assert_eq!(a.to_json().unwrap(), b.to_json().unwrap());
     }
 }
