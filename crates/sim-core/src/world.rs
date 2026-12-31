@@ -4,12 +4,13 @@ use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 
+use crate::building::Building;
 use crate::tile::Tile;
 use crate::traffic::Commuter;
 use crate::weather::Season;
 
 pub const MAX_DEBT: i64 = 10_000;
-pub const SAVE_VERSION: u32 = 2;
+pub const SAVE_VERSION: u32 = 3;
 
 #[derive(Serialize, Deserialize)]
 pub struct SaveFile<T> {
@@ -29,7 +30,6 @@ pub(crate) struct ScratchBuffers {
     pub best_voltage: Vec<u8>,
     pub source_plant: Vec<Option<usize>>,
     pub comp_tiles: Vec<usize>,
-    pub plants: Vec<usize>,
     pub queue: VecDeque<usize>,
     pub finalized: Vec<bool>,
     pub active_pumps: Vec<usize>,
@@ -48,6 +48,8 @@ pub struct World {
     pub width: usize,
     pub height: usize,
     pub tiles: Vec<Tile>,
+    pub buildings: Vec<Building>,
+    pub(crate) next_building_id: u32,
     pub tick: u64,
     pub funds: i64,
     pub rng: ChaCha8Rng,
@@ -78,6 +80,8 @@ impl World {
             width: w,
             height: h,
             tiles: vec![Tile::default(); w * h],
+            buildings: Vec::new(),
+            next_building_id: 1,
             tick: 0,
             funds: 0,
             rng: ChaCha8Rng::seed_from_u64(seed),
@@ -127,6 +131,14 @@ impl World {
             .ok_or_else(|| format!("out of bounds: ({x}, {y})"))?;
         self.tiles[i] = tile;
         Ok(())
+    }
+
+    pub fn get_building(&self, id: u32) -> Option<&Building> {
+        self.buildings.iter().find(|b| b.id == id)
+    }
+
+    pub fn get_building_mut(&mut self, id: u32) -> Option<&mut Building> {
+        self.buildings.iter_mut().find(|b| b.id == id)
     }
 
     pub fn set_elevation(&mut self, x: usize, y: usize, elev: u8) -> Result<(), String> {

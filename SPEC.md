@@ -2,7 +2,7 @@
 
 ## Workspace Architecture & Principles
 - `Cargo.toml` — Cargo workspace root (`resolver = "2"`).
-- `crates/sim-core` — Headless, deterministic simulation engine (`tile`, `world`, `command`, `terrain`, `weather`, `hydrology`, `fire`, `systems`, `traffic`).
+- `crates/sim-core` — Headless, deterministic simulation engine (`building`, `tile`, `world`, `command`, `terrain`, `weather`, `hydrology`, `fire`, `systems`, `traffic`).
 - `crates/sim-api` — JSON-serializable agent/session API (`Session`, `ActionAck`, `CitySummary`, `RegionView`, `WorldSnapshot`).
 - `crates/sim-api/src/bin/sim-cli.rs` — Headless NDJSON CLI runner (`sim-cli`).
 - **Core Principles**:
@@ -10,9 +10,21 @@
   - **Flat Arrays & Scratch Buffers**: Row-major `Vec<Tile>` (`index = y * width + x`, origin `(0, 0)` top-left, `0 <= x < width`, `0 <= y < height`) with reusable `#[serde(skip)]` scratch buffers.
   - **Minimal Dependencies**: Only `serde`, `serde_json`, `rand`, and `rand_chacha`.
 
-## Core Data Structures (`sim-core`)
-- `TileKind` (`#[default] Empty`): `Empty`, `Water`, `Road`, `Avenue`, `Bridge`, `PowerLine`, `PowerPlant`, `HydroDam`, `WaterPump`, `ZoneR`, `ZoneC`, `ZoneI`, `Park`, `FireStation`, `School`.
-- `Tile`: `kind: TileKind`, `elevation: u8`, `density: u8`, `powered: bool`, `watered: bool`, `pollution: u8`, `land_value: u8`, `traffic: u8`, `water_depth: u16`, `voltage: u8`, `water_pressure: u8`, `fire_intensity: u8`, `soil_moisture: u8` (`0..=100`), `congestion: u8` (`0..=200`), `hydro_output: u32`.
+## Core Data Structures (`sim-core` — v3 Phase 1, 1 tile = 1m)
+- `TileKind` (`#[default] Empty`): `Empty`, `Water`, `Road`, `Avenue`, `Highway`, `Bridge`, `PowerLine`, `PowerPlant`, `HydroDam`, `WaterPump`, `WaterTower`, `FireHydrant`, `ZoneR`, `ZoneC`, `ZoneI`, `Park`, `FireStation`, `School`.
+- `Tile` (compact): `kind: TileKind`, `elevation: u8`, `building_id: Option<u32>`, `powered: bool`, `watered: bool`, `pollution: u8`, `land_value: u8`, `traffic: u8`, `water_depth: u16`, `voltage: u8`, `water_pressure: u8`, `fire_intensity: u8`, `soil_moisture: u8` (`0..=100`), `congestion: u8` (`0..=200`).
+- `Building` (`building.rs`): `id: u32`, `kind: TileKind`, `x: usize`, `y: usize`, `w: u16`, `h: u16`, `floors: u8`, `powered: bool`, `watered: bool`, `water_storage: u8`, `hydro_output: u32`. Stored in `World::buildings: Vec<Building>` with `next_building_id: u32`.
+- Footprint validation (`validate_footprint`, 1 tile = 1m):
+  - Fixed: `FireHydrant` (`1x1`, f=1), `WaterTower` (`4x4`, f=1), `WaterPump` (`6x6`, f=1), `PowerPlant` (`12x12`, f=1).
+  - Roads: `Road` (min dim `4`), `Avenue` (min dim `8`), `Highway` (min dim `12`), `Bridge` (min dim in `{4, 8, 12}`, max dim `<= 96`).
+  - Min–Max: `ZoneR`/`ZoneC`/`ZoneI` (`6..=24` x `6..=24`, `floors 1..=30`), `Park` (`4..=48` x `4..=48`, f=1), `School`/`FireStation` (`8..=20` x `8..=20`, `floors 1..=4`), `HydroDam` (min dim `4..=8`, max dim `8..=48`, f=1).
+- `Command`:
+  - `Build { x, y, w, h, floors, kind }` — validates bounds, footprint, no overlapping `building_id`, terrain (`Water` only for `Bridge`/`HydroDam`), deducts `unit_cost * area * floors + high_rise_surcharge`, stamps `tile.kind` and `tile.building_id = Some(id)`.
+  - `UpgradeFloors { building_id, target_floors }` — validates `target_floors > b.floors` and within max floors; deducts `mobilization_fee (50 + 2*area) + (delta_base * 135) / 100 + surcharge_delta`.
+  - `Bulldoze { x, y }` — removes entire `Building` footprint (restoring `Water` for `Bridge`/`HydroDam`, else `Empty`).
+  - `Step { ticks }`, `SetTaxRate { rate }`, `IssueBond { amount }`, `RepayBond { amount }`.
+- Building-level scaling: Economy (`ZoneR` residents `area*floors/2`, `ZoneC` jobs `area*floors/3`, `ZoneI` jobs `area*floors/2`, `School` capacity `area*floors*2`, upkeep), Power (`area*floors` + HVAC + high-rise surcharge when `floors > 5`), Water (`min_water_pressure = 10 + floors * 2`), `HydroDam` (`dam_length * dam_head`), and `FireHydrant` (`1x1`, watered `-8`/tick within Manhattan radius `8`).
+- `SAVE_VERSION = 3`.
 - `Commuter`: `home: (usize, usize)`, `work: (usize, usize)`, `path: Vec<(usize, usize)>`, `delay: u8`.
 - `Season` (`#[default] Spring`): `Spring`, `Summer`, `Autumn`, `Winter`.
 - `World`:

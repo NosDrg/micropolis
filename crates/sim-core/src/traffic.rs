@@ -10,9 +10,11 @@ pub const TRAFFIC_INTERVAL: u64 = 5;
 pub const CONGESTION_THRESHOLD: u8 = 10;
 pub const ROAD_CAPACITY: u32 = 20;
 pub const AVENUE_CAPACITY: u32 = 50;
+pub const HIGHWAY_CAPACITY: u32 = 100;
 pub const BRIDGE_CAPACITY: u32 = 30;
 pub const BASE_COST_ROAD: u32 = 10;
 pub const BASE_COST_AVENUE: u32 = 8;
+pub const BASE_COST_HIGHWAY: u32 = 6;
 pub const BASE_COST_BRIDGE: u32 = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,7 +52,7 @@ impl PartialOrd for Node {
 
 fn is_passable_road(tile: &crate::tile::Tile) -> bool {
     match tile.kind {
-        TileKind::Road | TileKind::Avenue => tile.water_depth < 15,
+        TileKind::Road | TileKind::Avenue | TileKind::Highway => tile.water_depth < 15,
         TileKind::Bridge => tile.water_depth < 30,
         _ => false,
     }
@@ -58,6 +60,7 @@ fn is_passable_road(tile: &crate::tile::Tile) -> bool {
 
 fn road_step_cost(tile: &crate::tile::Tile) -> u32 {
     let base = match tile.kind {
+        TileKind::Highway => BASE_COST_HIGHWAY,
         TileKind::Avenue => BASE_COST_AVENUE,
         TileKind::Bridge => BASE_COST_BRIDGE,
         _ => BASE_COST_ROAD,
@@ -93,6 +96,36 @@ fn road_neighbors(world: &World, x: usize, y: usize) -> Vec<(usize, usize)> {
     .collect()
 }
 
+fn building_road_access(
+    world: &World,
+    bx: usize,
+    by: usize,
+    bw: usize,
+    bh: usize,
+) -> Vec<(usize, usize)> {
+    let (w, h) = (world.width, world.height);
+    let mut out = Vec::new();
+    for dx in 0..bw {
+        let x = bx + dx;
+        if by > 0 && is_passable_road(&world.tiles[(by - 1) * w + x]) {
+            out.push((x, by - 1));
+        }
+        if by + bh < h && is_passable_road(&world.tiles[(by + bh) * w + x]) {
+            out.push((x, by + bh));
+        }
+    }
+    for dy in 0..bh {
+        let y = by + dy;
+        if bx > 0 && is_passable_road(&world.tiles[y * w + (bx - 1)]) {
+            out.push((bx - 1, y));
+        }
+        if bx + bw < w && is_passable_road(&world.tiles[y * w + (bx + bw)]) {
+            out.push((bx + bw, y));
+        }
+    }
+    out
+}
+
 fn manhattan(a: (usize, usize), b: (usize, usize)) -> u32 {
     (a.0.abs_diff(b.0) + a.1.abs_diff(b.1)) as u32
 }
@@ -126,7 +159,7 @@ pub fn find_road_path(
     let heuristic = |x: usize, y: usize| -> u32 {
         goals
             .iter()
-            .map(|&g| manhattan((x, y), g) * BASE_COST_AVENUE)
+            .map(|&g| manhattan((x, y), g) * BASE_COST_HIGHWAY)
             .min()
             .unwrap_or(0)
     };
@@ -185,24 +218,13 @@ pub fn find_road_path(
     None
 }
 
-fn find_road_path_stamped(
+fn find_road_path_sets_stamped(
     world: &mut World,
-    start: (usize, usize),
-    goal: (usize, usize),
+    starts: &[(usize, usize)],
+    goals: &[(usize, usize)],
 ) -> Option<Vec<(usize, usize)>> {
     let (w, h) = (world.width, world.height);
     let n = w * h;
-    let mut starts = road_neighbors(world, start.0, start.1);
-    if world
-        .get_tile(start.0, start.1)
-        .is_some_and(is_passable_road)
-    {
-        starts.push(start);
-    }
-    let mut goals = road_neighbors(world, goal.0, goal.1);
-    if world.get_tile(goal.0, goal.1).is_some_and(is_passable_road) {
-        goals.push(goal);
-    }
     if starts.is_empty() || goals.is_empty() {
         return None;
     }
@@ -222,20 +244,20 @@ fn find_road_path_stamped(
         world.scratch.astar_is_goal.resize(n, 0);
     }
 
-    for &(gx, gy) in &goals {
+    for &(gx, gy) in goals {
         world.scratch.astar_is_goal[gy * w + gx] = stamp;
     }
 
     let heuristic = |x: usize, y: usize| -> u32 {
         goals
             .iter()
-            .map(|&g| manhattan((x, y), g) * BASE_COST_AVENUE)
+            .map(|&g| manhattan((x, y), g) * BASE_COST_HIGHWAY)
             .min()
             .unwrap_or(0)
     };
 
     let mut open = BinaryHeap::new();
-    for &(sx, sy) in &starts {
+    for &(sx, sy) in starts {
         let idx = sy * w + sx;
         let cost = road_step_cost(&world.tiles[idx]);
         let prev_g = if world.scratch.astar_seen[idx] == stamp {
@@ -314,27 +336,29 @@ pub fn update_traffic(world: &mut World) {
         return;
     }
 
-    let (w, h) = (world.width, world.height);
+    let (w, _h) = (world.width, world.height);
     for tile in &mut world.tiles {
         tile.traffic = 0;
     }
     world.commuters.clear();
 
-    let homes: Vec<(usize, usize, u8)> = (0..h)
-        .flat_map(|y| (0..w).map(move |x| (x, y)))
-        .filter_map(|(x, y)| {
-            let t = world.tiles[y * w + x];
-            (t.kind == TileKind::ZoneR && t.density > 0).then_some((x, y, t.density))
+    let homes: Vec<((usize, usize), u8, Vec<(usize, usize)>)> = world
+        .buildings
+        .iter()
+        .filter(|b| b.kind == TileKind::ZoneR && b.floors > 0)
+        .filter_map(|b| {
+            let access = building_road_access(world, b.x, b.y, b.w as usize, b.h as usize);
+            (!access.is_empty()).then_some(((b.x, b.y), b.floors.clamp(1, 10), access))
         })
         .collect();
 
-    let workplaces: Vec<(usize, usize)> = (0..h)
-        .flat_map(|y| (0..w).map(move |x| (x, y)))
-        .filter(|&(x, y)| {
-            matches!(
-                world.tiles[y * w + x].kind,
-                TileKind::ZoneC | TileKind::ZoneI
-            )
+    let workplaces: Vec<((usize, usize), Vec<(usize, usize)>)> = world
+        .buildings
+        .iter()
+        .filter(|b| matches!(b.kind, TileKind::ZoneC | TileKind::ZoneI))
+        .filter_map(|b| {
+            let access = building_road_access(world, b.x, b.y, b.w as usize, b.h as usize);
+            (!access.is_empty()).then_some(((b.x, b.y), access))
         })
         .collect();
 
@@ -346,14 +370,18 @@ pub fn update_traffic(world: &mut World) {
         return;
     }
 
-    for (hx, hy, density) in homes {
-        let mut candidates = workplaces.clone();
-        candidates.sort_by_key(|&(wx, wy)| (manhattan((hx, hy), (wx, wy)), wy, wx));
+    for (home_pos, commuter_count, starts) in homes {
+        let mut order: Vec<usize> = (0..workplaces.len()).collect();
+        order.sort_by_key(|&i| {
+            let wp = workplaces[i].0;
+            (manhattan(home_pos, wp), wp.1, wp.0)
+        });
 
         let mut found = None;
-        for work in candidates {
-            if let Some(p) = find_road_path_stamped(world, (hx, hy), work) {
-                found = Some((work, p));
+        for wi in order {
+            let (work_pos, ref goals) = workplaces[wi];
+            if let Some(p) = find_road_path_sets_stamped(world, &starts, goals) {
+                found = Some((work_pos, p));
                 break;
             }
         }
@@ -361,13 +389,13 @@ pub fn update_traffic(world: &mut World) {
             continue;
         };
 
-        for _ in 0..density {
+        for _ in 0..commuter_count {
             for &(px, py) in &path {
                 let idx = py * w + px;
                 world.tiles[idx].traffic = world.tiles[idx].traffic.saturating_add(1);
             }
             world.commuters.push(Commuter {
-                home: (hx, hy),
+                home: home_pos,
                 work,
                 path: path.clone(),
                 delay: 0,
@@ -389,8 +417,9 @@ pub fn update_traffic(world: &mut World) {
     let mut active_roads: u32 = 0;
     for tile in &mut world.tiles {
         match tile.kind {
-            TileKind::Road | TileKind::Avenue | TileKind::Bridge => {
+            TileKind::Road | TileKind::Avenue | TileKind::Highway | TileKind::Bridge => {
                 let cap = match tile.kind {
+                    TileKind::Highway => HIGHWAY_CAPACITY,
                     TileKind::Avenue => AVENUE_CAPACITY,
                     TileKind::Bridge => BRIDGE_CAPACITY,
                     _ => ROAD_CAPACITY,

@@ -41,10 +41,14 @@ pub fn update_hydrology(world: &mut World) {
                     (x, y + 1),
                 ]
                 .into_iter()
-                .any(|(nx, ny)| nx < w && ny < h && world.tiles[ny * w + nx].elevation < t.elevation);
+                .any(|(nx, ny)| {
+                    nx < w && ny < h && world.tiles[ny * w + nx].elevation < t.elevation
+                });
                 if has_lower {
-                    world.tiles[idx].water_depth =
-                        world.tiles[idx].water_depth.saturating_add(source_inflow).min(30);
+                    world.tiles[idx].water_depth = world.tiles[idx]
+                        .water_depth
+                        .saturating_add(source_inflow)
+                        .min(30);
                 }
             }
         }
@@ -156,109 +160,113 @@ pub fn update_hydrology(world: &mut World) {
         }
     }
 
-    // HydroDam controlled release & power head computation
-    for y in 0..h {
-        for x in 0..w {
-            let idx = y * w + x;
-            if world.tiles[idx].kind != TileKind::HydroDam {
-                world.tiles[idx].hydro_output = 0;
-                continue;
-            }
-            let dam_elev = world.tiles[idx].elevation;
-            let mut up_neighbors = [0usize; 4];
-            let mut up_count = 0usize;
-            let mut down_neighbors = [0usize; 4];
-            let mut down_count = 0usize;
-
-            for (nx, ny) in [
-                (x.wrapping_sub(1), y),
-                (x + 1, y),
-                (x, y.wrapping_sub(1)),
-                (x, y + 1),
-            ] {
-                if nx < w && ny < h {
-                    let ni = ny * w + nx;
-                    let nt = world.tiles[ni];
-                    if nt.kind == TileKind::HydroDam {
-                        continue;
-                    }
-                    if nt.elevation >= dam_elev {
-                        up_neighbors[up_count] = ni;
-                        up_count += 1;
-                    } else {
-                        down_neighbors[down_count] = ni;
-                        down_count += 1;
-                    }
-                }
-            }
-
-            if up_count == 0 || down_count == 0 {
-                world.tiles[idx].hydro_output = 0;
-                continue;
-            }
-
-            let mut reservoir: u16 = 0;
-            let mut max_up_h: u16 = 0;
-            for &ui in &up_neighbors[..up_count] {
-                let d = next_depth[ui];
-                reservoir = reservoir.saturating_add(d);
-                let uh = (world.tiles[ui].elevation as u16) * 10 + d;
-                if uh > max_up_h {
-                    max_up_h = uh;
-                }
-            }
-
-            let mut min_down_h: u16 = u16::MAX;
-            for &di in &down_neighbors[..down_count] {
-                let dh = (world.tiles[di].elevation as u16) * 10 + next_depth[di];
-                if dh < min_down_h {
-                    min_down_h = dh;
-                }
-            }
-
-            let release: u16 = if reservoir >= DAM_SPILLWAY_THRESHOLD {
-                DAM_BASE_RELEASE.saturating_add(reservoir - DAM_SPILLWAY_THRESHOLD)
-            } else {
-                reservoir.min(DAM_BASE_RELEASE)
-            };
-
-            let mut remaining = release;
-            for &ui in &up_neighbors[..up_count] {
-                if remaining == 0 {
-                    break;
-                }
-                let take = remaining.min(next_depth[ui]);
-                next_depth[ui] -= take;
-                remaining -= take;
-            }
-            let actual_release = release - remaining;
-
-            if actual_release > 0 {
-                let share = actual_release / (down_count as u16);
-                let rem = actual_release % (down_count as u16);
-                for (k, &di) in down_neighbors[..down_count].iter().enumerate() {
-                    let add = share + if k == 0 { rem } else { 0 };
-                    next_depth[di] = next_depth[di].saturating_add(add);
-                }
-            }
-
-            // Cap upstream reservoir depth at DAM_RESERVOIR_CAP, spilling any excess downstream
-            for &ui in &up_neighbors[..up_count] {
-                if next_depth[ui] > DAM_RESERVOIR_CAP {
-                    let overflow = next_depth[ui] - DAM_RESERVOIR_CAP;
-                    next_depth[ui] = DAM_RESERVOIR_CAP;
-                    next_depth[down_neighbors[0]] =
-                        next_depth[down_neighbors[0]].saturating_add(overflow);
-                }
-            }
-
-            let dam_head = max_up_h.saturating_sub(min_down_h);
-            world.tiles[idx].hydro_output = if actual_release > 0 && dam_head > 0 {
-                ((actual_release as u32 * dam_head as u32) / 2).clamp(10, 120)
-            } else {
-                0
-            };
+    // HydroDam controlled release & building-level power head computation
+    for b in &mut world.buildings {
+        if b.kind != TileKind::HydroDam {
+            b.hydro_output = 0;
+            continue;
         }
+        let mut up_neighbors: Vec<usize> = Vec::new();
+        let mut down_neighbors: Vec<usize> = Vec::new();
+
+        for dy in 0..(b.h as usize) {
+            for dx in 0..(b.w as usize) {
+                let x = b.x + dx;
+                let y = b.y + dy;
+                let dam_elev = world.tiles[y * w + x].elevation;
+                for (nx, ny) in [
+                    (x.wrapping_sub(1), y),
+                    (x + 1, y),
+                    (x, y.wrapping_sub(1)),
+                    (x, y + 1),
+                ] {
+                    if nx < w && ny < h {
+                        let ni = ny * w + nx;
+                        let nt = world.tiles[ni];
+                        if nt.building_id == Some(b.id) || nt.kind == TileKind::HydroDam {
+                            continue;
+                        }
+                        if nt.elevation >= dam_elev {
+                            if !up_neighbors.contains(&ni) {
+                                up_neighbors.push(ni);
+                            }
+                        } else if !down_neighbors.contains(&ni) {
+                            down_neighbors.push(ni);
+                        }
+                    }
+                }
+            }
+        }
+
+        if up_neighbors.is_empty() || down_neighbors.is_empty() {
+            b.hydro_output = 0;
+            continue;
+        }
+
+        let mut reservoir: u32 = 0;
+        let mut max_up_h: u16 = 0;
+        for &ui in &up_neighbors {
+            let d = next_depth[ui];
+            reservoir = reservoir.saturating_add(d as u32);
+            let uh = (world.tiles[ui].elevation as u16) * 10 + d;
+            if uh > max_up_h {
+                max_up_h = uh;
+            }
+        }
+
+        let mut min_down_h: u16 = u16::MAX;
+        for &di in &down_neighbors {
+            let dh = (world.tiles[di].elevation as u16) * 10 + next_depth[di];
+            if dh < min_down_h {
+                min_down_h = dh;
+            }
+        }
+
+        let dam_length = b.w.max(b.h) as u32;
+        let base_rel = (DAM_BASE_RELEASE as u32) * dam_length;
+        let spill_thresh = (DAM_SPILLWAY_THRESHOLD as u32) * (up_neighbors.len() as u32);
+        let release: u32 = if reservoir >= spill_thresh {
+            base_rel.saturating_add(reservoir - spill_thresh)
+        } else {
+            reservoir.min(base_rel)
+        };
+
+        let mut remaining = release;
+        for &ui in &up_neighbors {
+            if remaining == 0 {
+                break;
+            }
+            let take = (remaining.min(next_depth[ui] as u32)) as u16;
+            next_depth[ui] -= take;
+            remaining -= take as u32;
+        }
+        let actual_release = release - remaining;
+
+        if actual_release > 0 {
+            let dc = down_neighbors.len() as u32;
+            let share = (actual_release / dc) as u16;
+            let rem = (actual_release % dc) as u16;
+            for (k, &di) in down_neighbors.iter().enumerate() {
+                let add = share.saturating_add(if k == 0 { rem } else { 0 });
+                next_depth[di] = next_depth[di].saturating_add(add);
+            }
+        }
+
+        for &ui in &up_neighbors {
+            if next_depth[ui] > DAM_RESERVOIR_CAP {
+                let overflow = next_depth[ui] - DAM_RESERVOIR_CAP;
+                next_depth[ui] = DAM_RESERVOIR_CAP;
+                next_depth[down_neighbors[0]] =
+                    next_depth[down_neighbors[0]].saturating_add(overflow);
+            }
+        }
+
+        let dam_head = max_up_h.saturating_sub(min_down_h) as u32;
+        b.hydro_output = if actual_release > 0 && dam_head > 0 {
+            (dam_length * dam_head * 4).clamp(50, 20_000)
+        } else {
+            0
+        };
     }
 
     let dry: u8 = if world.temperature >= 30 { 2 } else { 1 };

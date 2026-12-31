@@ -10,9 +10,9 @@ fn cli_stdin_ndjson_milestones_and_save_load_roundtrip() {
     let _ = std::fs::remove_file(&save_path);
 
     let ndjson = concat!(
-        r#"{"Build": {"x": 2, "y": 2, "kind": "PowerPlant"}}"#,
+        r#"{"Build": {"x": 0, "y": 0, "w": 12, "h": 12, "floors": 1, "kind": "PowerPlant"}}"#,
         "\n",
-        r#"{"Build": {"x": 3, "y": 2, "kind": "ZoneR"}}"#,
+        r#"{"Build": {"x": 12, "y": 0, "w": 6, "h": 6, "floors": 2, "kind": "ZoneR"}}"#,
         "\n",
         r#"{"Step": {"ticks": 50}}"#,
         "\n"
@@ -20,7 +20,10 @@ fn cli_stdin_ndjson_milestones_and_save_load_roundtrip() {
 
     let mut child = Command::new(bin)
         .args([
-            "--terrain",
+            "--width",
+            "32",
+            "--height",
+            "32",
             "--seed",
             "42",
             "--every",

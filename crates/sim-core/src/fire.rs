@@ -12,6 +12,8 @@ pub const MAX_FIRE_TRAVEL_COST: u32 = 80;
 pub const FAST_RESPONSE_COST: u32 = 40;
 pub const FULL_SUPPRESSION: u8 = 20;
 pub const DELAYED_SUPPRESSION: u8 = 10;
+pub const HYDRANT_RADIUS: usize = 8;
+pub const HYDRANT_SUPPRESSION: u8 = 8;
 
 #[derive(Copy, Clone, Eq, PartialEq)]
 struct FireNode {
@@ -36,14 +38,18 @@ impl PartialOrd for FireNode {
 
 fn is_fire_drivable(t: &Tile) -> bool {
     match t.kind {
-        TileKind::Road | TileKind::Avenue => t.water_depth < 15,
+        TileKind::Road | TileKind::Avenue | TileKind::Highway => t.water_depth < 15,
         TileKind::Bridge => t.water_depth < 30,
         _ => false,
     }
 }
 
 fn fire_road_step_cost(t: &Tile) -> u32 {
-    let base = if t.kind == TileKind::Avenue { 8 } else { 10 };
+    let base = match t.kind {
+        TileKind::Highway => 6,
+        TileKind::Avenue => 8,
+        _ => 10,
+    };
     let congestion_penalty = if t.congestion > 50 {
         ((t.congestion as u32) - 50) / 5
     } else {
@@ -93,7 +99,7 @@ pub fn update_fire(world: &mut World) {
                 f = f.saturating_sub(25);
             } else if t.watered {
                 f = f.saturating_sub(10);
-            } else if t.kind == TileKind::PowerPlant || t.density > 0 {
+            } else if t.kind == TileKind::PowerPlant || t.building_id.is_some() {
                 f = f.saturating_add(8).min(100);
             } else {
                 f = f.saturating_sub(15);
@@ -107,7 +113,8 @@ pub fn update_fire(world: &mut World) {
         for x in 0..w {
             let idx = y * w + x;
             let t = world.tiles[idx];
-            if !is_tile_flammable(&t, world.temperature) || t.fire_intensity < FIRE_SPREAD_THRESHOLD {
+            if !is_tile_flammable(&t, world.temperature) || t.fire_intensity < FIRE_SPREAD_THRESHOLD
+            {
                 continue;
             }
             for (dx, dy) in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)] {
@@ -137,9 +144,32 @@ pub fn update_fire(world: &mut World) {
                 } else {
                     0
                 };
-                let delta = 8 + (nt.density as i16) * 4 + wind_mod + temp_mod - water_mod;
+                let fuel_mod: i16 = if nt.building_id.is_some() { 4 } else { 0 };
+                let delta = 8 + fuel_mod + wind_mod + temp_mod - water_mod;
                 if delta > 0 {
                     next_fire[ni] = next_fire[ni].saturating_add(delta as u8).min(100);
+                }
+            }
+        }
+    }
+
+    // Active FireHydrant suppression (-8/tick within Manhattan radius 8)
+    for b in &world.buildings {
+        if b.kind == TileKind::FireHydrant && b.watered {
+            let hx = b.x;
+            let hy = b.y;
+            let y0 = hy.saturating_sub(HYDRANT_RADIUS);
+            let y1 = (hy + HYDRANT_RADIUS).min(h - 1);
+            let x0 = hx.saturating_sub(HYDRANT_RADIUS);
+            let x1 = (hx + HYDRANT_RADIUS).min(w - 1);
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    if x.abs_diff(hx) + y.abs_diff(hy) <= HYDRANT_RADIUS {
+                        let idx = y * w + x;
+                        if next_fire[idx] > 0 {
+                            next_fire[idx] = next_fire[idx].saturating_sub(HYDRANT_SUPPRESSION);
+                        }
+                    }
                 }
             }
         }
@@ -273,16 +303,34 @@ pub fn update_fire(world: &mut World) {
         }
     }
 
-    let apply_damage = world.tick > 0 && world.tick % FIRE_DAMAGE_INTERVAL == 0;
     for (idx, tile) in world.tiles.iter_mut().enumerate() {
         tile.fire_intensity = next_fire[idx];
-        if apply_damage
-            && tile.fire_intensity >= FIRE_DAMAGE_THRESHOLD
-            && matches!(tile.kind, TileKind::ZoneR | TileKind::ZoneC | TileKind::ZoneI)
-        {
-            tile.density = tile.density.saturating_sub(1);
+    }
+
+    if world.tick > 0 && world.tick % FIRE_DAMAGE_INTERVAL == 0 {
+        for b in &mut world.buildings {
+            if !matches!(b.kind, TileKind::ZoneR | TileKind::ZoneC | TileKind::ZoneI)
+                || b.floors <= 1
+            {
+                continue;
+            }
+            let mut damaged = false;
+            'check: for dy in 0..(b.h as usize) {
+                for dx in 0..(b.w as usize) {
+                    if world.tiles[(b.y + dy) * w + (b.x + dx)].fire_intensity
+                        >= FIRE_DAMAGE_THRESHOLD
+                    {
+                        damaged = true;
+                        break 'check;
+                    }
+                }
+            }
+            if damaged {
+                b.floors -= 1;
+            }
         }
     }
+
     world.scratch.next_fire = next_fire;
     world.scratch.fire_stations = stations;
 }

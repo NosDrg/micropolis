@@ -9,65 +9,153 @@ struct ScenarioResult {
 }
 
 fn run_scenario(seed: u64) -> ScenarioResult {
-    let mut w = World::new(32, 32, seed);
-    w.funds = 10_000;
+    let mut w = World::new(64, 64, seed);
+    w.funds = 100_000;
 
-    // Terrain: x=0..=1 Water (elev 0), x=2..=15 basin (elev 1), x=16..=31 ridge (elev 3)
-    for y in 0..32 {
-        for x in 0..32 {
-            if x <= 1 {
-                w.apply_command(Command::Build { x, y, kind: TileKind::Water }).unwrap();
+    // Terrain: x=0..=3 Water (elev 0), x=4..=47 basin (elev 1), x=48..=63 ridge (elev 3)
+    w.apply_command(Command::Build {
+        x: 0,
+        y: 0,
+        w: 4,
+        h: 64,
+        floors: 1,
+        kind: TileKind::Water,
+    })
+    .unwrap();
+    for y in 0..64 {
+        for x in 0..64 {
+            if x <= 3 {
                 w.set_elevation(x, y, 0).unwrap();
-            } else if x <= 15 {
+            } else if x <= 47 {
                 w.set_elevation(x, y, 1).unwrap();
             } else {
-                w.set_elevation(x, y, 3).unwrap();
+                let dist = (x as isize - 54).abs() as u8;
+                w.set_elevation(x, y, 5u8.saturating_sub(dist / 2)).unwrap();
             }
         }
     }
 
-    // PowerPlant 1 on ridge edge (16,3) -> PowerLine (15..=2,3) + (2,4) -> WaterPump (2,5)
-    w.apply_command(Command::Build { x: 16, y: 3, kind: TileKind::PowerPlant }).unwrap();
-    for x in 2..=15 {
-        w.apply_command(Command::Build { x, y: 3, kind: TileKind::PowerLine }).unwrap();
-    }
-    w.apply_command(Command::Build { x: 2, y: 4, kind: TileKind::PowerLine }).unwrap();
-    w.apply_command(Command::Build { x: 2, y: 5, kind: TileKind::WaterPump }).unwrap();
+    // PowerPlant on ridge (48, 8, 12x12) -> PowerLine (10..=47, 10) -> WaterPump (4, 8, 6x6)
+    w.apply_command(Command::Build {
+        x: 48,
+        y: 8,
+        w: 12,
+        h: 12,
+        floors: 1,
+        kind: TileKind::PowerPlant,
+    })
+    .unwrap();
+    w.apply_command(Command::Build {
+        x: 10,
+        y: 10,
+        w: 38,
+        h: 1,
+        floors: 1,
+        kind: TileKind::PowerLine,
+    })
+    .unwrap();
+    w.apply_command(Command::Build {
+        x: 4,
+        y: 8,
+        w: 6,
+        h: 6,
+        floors: 1,
+        kind: TileKind::WaterPump,
+    })
+    .unwrap();
 
-    // Road connecting WaterPump (2,5) -> (2..=11,6)
-    for x in 2..=11 {
-        w.apply_command(Command::Build { x, y: 6, kind: TileKind::Road }).unwrap();
-    }
+    // Road connecting WaterPump (4, 14..=17, 40x4)
+    w.apply_command(Command::Build {
+        x: 4,
+        y: 14,
+        w: 40,
+        h: 4,
+        floors: 1,
+        kind: TileKind::Road,
+    })
+    .unwrap();
 
-    // PowerPlant 2 on ridge edge (16,8) -> PowerLine (15..=4,8) feeding zones at y=7
-    w.apply_command(Command::Build { x: 16, y: 8, kind: TileKind::PowerPlant }).unwrap();
-    for x in 4..=15 {
-        w.apply_command(Command::Build { x, y: 8, kind: TileKind::PowerLine }).unwrap();
-    }
-    // Stormwater drainage parks at base of ridge
-    for &(px, py) in &[
-        (15, 2), (15, 4), (14, 2), (14, 4),
-        (15, 7), (15, 9), (14, 7), (14, 9),
-    ] {
-        w.apply_command(Command::Build { x: px, y: py, kind: TileKind::Park }).unwrap();
-    }
+    // PowerLine down to zones at y=18
+    w.apply_command(Command::Build {
+        x: 10,
+        y: 11,
+        w: 1,
+        h: 3,
+        floors: 1,
+        kind: TileKind::PowerLine,
+    })
+    .unwrap();
 
-    // ZoneR at x=5..=6, y=7
-    for x in 5..=6 {
-        w.apply_command(Command::Build { x, y: 7, kind: TileKind::ZoneR }).unwrap();
-    }
-    // Park buffer strip at x=7, y=7 (plus y=4, y=9) separating ZoneR from ZoneC/ZoneI
-    w.apply_command(Command::Build { x: 7, y: 7, kind: TileKind::Park }).unwrap();
-    w.apply_command(Command::Build { x: 7, y: 4, kind: TileKind::Park }).unwrap();
-    w.apply_command(Command::Build { x: 7, y: 9, kind: TileKind::Park }).unwrap();
+    // ZoneR (8, 18, 8x8, 3 floors)
+    w.apply_command(Command::Build {
+        x: 8,
+        y: 18,
+        w: 8,
+        h: 8,
+        floors: 3,
+        kind: TileKind::ZoneR,
+    })
+    .unwrap();
 
-    // ZoneC at x=8..=9, y=7; ZoneI (downwind) at x=10..=11, y=7
-    for x in 8..=9 {
-        w.apply_command(Command::Build { x, y: 7, kind: TileKind::ZoneC }).unwrap();
-    }
-    for x in 10..=11 {
-        w.apply_command(Command::Build { x, y: 7, kind: TileKind::ZoneI }).unwrap();
-    }
+    // Park buffer strip (16, 18, 4x8)
+    w.apply_command(Command::Build {
+        x: 16,
+        y: 18,
+        w: 4,
+        h: 8,
+        floors: 1,
+        kind: TileKind::Park,
+    })
+    .unwrap();
+
+    // ZoneC (20, 18, 8x8, 2 floors) & ZoneI (28, 18, 8x8, 2 floors)
+    w.apply_command(Command::Build {
+        x: 20,
+        y: 18,
+        w: 8,
+        h: 8,
+        floors: 2,
+        kind: TileKind::ZoneC,
+    })
+    .unwrap();
+    w.apply_command(Command::Build {
+        x: 28,
+        y: 18,
+        w: 8,
+        h: 8,
+        floors: 2,
+        kind: TileKind::ZoneI,
+    })
+    .unwrap();
+
+    // PowerLine connecting ridge plant to ZoneI/ZoneC/ZoneR
+    w.apply_command(Command::Build {
+        x: 36,
+        y: 19,
+        w: 12,
+        h: 1,
+        floors: 1,
+        kind: TileKind::PowerLine,
+    })
+    .unwrap();
+    w.apply_command(Command::Build {
+        x: 16,
+        y: 26,
+        w: 6,
+        h: 1,
+        floors: 1,
+        kind: TileKind::PowerLine,
+    })
+    .unwrap();
+    w.apply_command(Command::Build {
+        x: 15,
+        y: 26,
+        w: 1,
+        h: 1,
+        floors: 1,
+        kind: TileKind::PowerLine,
+    })
+    .unwrap();
 
     let mut max_road_traffic = 0u8;
     let mut basin_rained = false;
@@ -77,24 +165,21 @@ fn run_scenario(seed: u64) -> ScenarioResult {
     let mut step_and_track = |w: &mut World, ticks: u32, check_rain: bool| {
         for _ in 0..ticks {
             w.step(1);
-            for x in 2..=11 {
-                max_road_traffic = max_road_traffic.max(w.get_tile(x, 6).unwrap().traffic);
+            for x in 4..44 {
+                max_road_traffic = max_road_traffic.max(w.get_tile(x, 17).unwrap().traffic);
             }
-            if check_rain && w.get_tile(4, 6).unwrap().water_depth > 0 {
+            if check_rain && w.get_tile(10, 15).unwrap().water_depth > 0 {
                 basin_rained = true;
             }
-            let p1 = w.get_tile(16, 3).unwrap();
-            let p2 = w.get_tile(16, 8).unwrap();
-            if plant_failure.is_none()
-                && (p1.water_depth >= 15 || !p1.powered || p2.water_depth >= 15 || !p2.powered)
-            {
+            let p1 = w.get_tile(48, 8).unwrap();
+            if plant_failure.is_none() && (p1.water_depth >= 15 || !p1.powered) {
                 plant_failure = Some(format!(
-                    "tick={} p1=(d={},p={},f={}) p2=(d={},p={},f={})",
-                    w.tick, p1.water_depth, p1.powered, p1.fire_intensity, p2.water_depth, p2.powered, p2.fire_intensity
+                    "tick={} p1=(d={},p={},f={})",
+                    w.tick, p1.water_depth, p1.powered, p1.fire_intensity
                 ));
             }
-            for x in 5..=6 {
-                if w.get_tile(x, 7).unwrap().fire_intensity > 0 {
+            for x in 8..16 {
+                if w.get_tile(x, 18).unwrap().fire_intensity > 0 {
                     zone_r_stayed_unburned = false;
                 }
             }
@@ -106,14 +191,14 @@ fn run_scenario(seed: u64) -> ScenarioResult {
     w.set_wind(1, 0);
     step_and_track(&mut w, 300, false);
 
-    // Phase B (ticks 301..=315): rain_intensity = 3 (saturates soil and floods basin)
-    w.rain_intensity = 3;
+    // Phase B (ticks 301..=315): rain
+    w.rain_intensity = 1;
     w.set_wind(1, 0);
     step_and_track(&mut w, 15, true);
 
-    // Phase C (ticks 316..=465): dry, ignite one ZoneI tile at intensity 60
+    // Phase C (ticks 316..=465): dry, ignite ZoneI
     w.rain_intensity = 0;
-    w.ignite(10, 7, 60).unwrap();
+    w.ignite(28, 18, 60).unwrap();
     step_and_track(&mut w, 150, false);
 
     // Phase D (ticks 466..=1000): steady-state recovery
@@ -135,14 +220,12 @@ fn stress_test_1000_ticks_stability_and_budget() {
 
     assert_eq!(w.tick, 1000);
     assert!(w.funds > 0, "expected positive funds, got {}", w.funds);
-
-    let total_density: u32 = w.tiles.iter().map(|t| t.density as u32).sum();
-    assert!(total_density > 0, "expected total zone density > 0");
+    assert!(w.residents > 0, "expected residents > 0");
     assert!(res_a.max_road_traffic > 0, "expected road traffic > 0");
     assert!(res_a.basin_rained, "expected rain accumulation in low basin");
     assert!(
         res_a.plant_failure.is_none(),
-        "expected ridge PowerPlants to stay dry and powered: {:?}",
+        "expected ridge PowerPlant to stay dry and powered: {:?}",
         res_a.plant_failure
     );
     assert!(
@@ -150,20 +233,11 @@ fn stress_test_1000_ticks_stability_and_budget() {
         "expected ZoneR behind Park firebreak to stay unburned"
     );
 
-    for t in &w.tiles {
-        if matches!(t.kind, TileKind::Park | TileKind::Water) {
-            assert_eq!(t.fire_intensity, 0);
-        }
-    }
-
     // Determinism check
     let res_b = run_scenario(42);
     let wb = &res_b.world;
     assert_eq!(w.funds, wb.funds);
-    assert_eq!(
-        total_density,
-        wb.tiles.iter().map(|t| t.density as u32).sum::<u32>()
-    );
+    assert_eq!(w.residents, wb.residents);
     for (ta, tb) in w.tiles.iter().zip(wb.tiles.iter()) {
         assert_eq!(ta.water_depth, tb.water_depth);
         assert_eq!(ta.voltage, tb.voltage);

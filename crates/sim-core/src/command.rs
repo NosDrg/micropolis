@@ -1,44 +1,195 @@
 use serde::{Deserialize, Serialize};
 
+use crate::building::{
+    build_cost, max_floors, upgrade_floors_cost, validate_footprint, Building,
+};
 use crate::tile::{Tile, TileKind};
 use crate::world::{World, MAX_DEBT};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Command {
-    Build { x: usize, y: usize, kind: TileKind },
-    Bulldoze { x: usize, y: usize },
-    Step { ticks: u32 },
-    SetTaxRate { rate: u8 },
-    IssueBond { amount: i64 },
-    RepayBond { amount: i64 },
+    Build {
+        x: usize,
+        y: usize,
+        w: u16,
+        h: u16,
+        floors: u8,
+        kind: TileKind,
+    },
+    UpgradeFloors {
+        building_id: u32,
+        target_floors: u8,
+    },
+    Bulldoze {
+        x: usize,
+        y: usize,
+    },
+    Step {
+        ticks: u32,
+    },
+    SetTaxRate {
+        rate: u8,
+    },
+    IssueBond {
+        amount: i64,
+    },
+    RepayBond {
+        amount: i64,
+    },
 }
 
 impl World {
     pub fn apply_command(&mut self, cmd: Command) -> Result<(), String> {
         match cmd {
-            Command::Build { x, y, kind } => {
-                let mut tile = *self
-                    .get_tile(x, y)
-                    .ok_or_else(|| format!("out of bounds: ({x}, {y})"))?;
-                if kind == TileKind::HydroDam {
-                    if tile.kind != TileKind::Water {
-                        return Err("HydroDam can only be built on Water".to_string());
-                    }
-                    self.funds -= 250;
-                } else if kind == TileKind::Bridge {
-                    if tile.kind != TileKind::Water {
-                        return Err("Bridge can only be built on Water".to_string());
-                    }
-                    self.funds -= 40;
+            Command::Build {
+                x,
+                y,
+                w,
+                h,
+                floors,
+                kind,
+            } => {
+                validate_footprint(kind, w, h, floors)?;
+                let w_usize = w as usize;
+                let h_usize = h as usize;
+                if x.checked_add(w_usize).is_none_or(|end_x| end_x > self.width)
+                    || y.checked_add(h_usize).is_none_or(|end_y| end_y > self.height)
+                {
+                    return Err(format!(
+                        "footprint {w}x{h} at ({x}, {y}) out of bounds ({}x{})",
+                        self.width, self.height
+                    ));
                 }
-                tile.kind = kind;
-                self.set_tile(x, y, tile)
+
+                // Check terrain and overlap across entire footprint
+                for dy in 0..h_usize {
+                    for dx in 0..w_usize {
+                        let tx = x + dx;
+                        let ty = y + dy;
+                        let tile = self.tiles[ty * self.width + tx];
+                        if tile.building_id.is_some() {
+                            return Err(format!("overlap with existing building at ({tx}, {ty})"));
+                        }
+                        match kind {
+                            TileKind::Bridge | TileKind::HydroDam => {
+                                if tile.kind != TileKind::Water {
+                                    return Err(format!(
+                                        "{kind:?} can only be built on Water (found {:?} at ({tx}, {ty}))",
+                                        tile.kind
+                                    ));
+                                }
+                            }
+                            TileKind::Water | TileKind::Empty => {}
+                            _ => {
+                                if tile.kind == TileKind::Water {
+                                    return Err(format!(
+                                        "{kind:?} cannot be built on Water at ({tx}, {ty})"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let cost = build_cost(kind, w, h, floors);
+                self.funds -= cost;
+
+                if matches!(kind, TileKind::Water | TileKind::Empty) {
+                    for dy in 0..h_usize {
+                        for dx in 0..w_usize {
+                            let idx = (y + dy) * self.width + (x + dx);
+                            self.tiles[idx].kind = kind;
+                            self.tiles[idx].building_id = None;
+                        }
+                    }
+                    return Ok(());
+                }
+
+                let id = self.next_building_id;
+                self.next_building_id += 1;
+
+                self.buildings.push(Building {
+                    id,
+                    kind,
+                    x,
+                    y,
+                    w,
+                    h,
+                    floors,
+                    powered: false,
+                    watered: false,
+                    water_storage: 0,
+                    hydro_output: 0,
+                });
+
+                for dy in 0..h_usize {
+                    for dx in 0..w_usize {
+                        let idx = (y + dy) * self.width + (x + dx);
+                        self.tiles[idx].kind = kind;
+                        self.tiles[idx].building_id = Some(id);
+                    }
+                }
+                Ok(())
+            }
+            Command::UpgradeFloors {
+                building_id,
+                target_floors,
+            } => {
+                let idx = self
+                    .buildings
+                    .iter()
+                    .position(|b| b.id == building_id)
+                    .ok_or_else(|| format!("building not found: {building_id}"))?;
+                let b = &self.buildings[idx];
+                let max_f = max_floors(b.kind);
+                if target_floors <= b.floors {
+                    return Err(format!(
+                        "target_floors ({target_floors}) must be greater than current floors ({})",
+                        b.floors
+                    ));
+                }
+                if target_floors > max_f {
+                    return Err(format!(
+                        "target_floors ({target_floors}) exceeds max floors ({max_f}) for {:?}",
+                        b.kind
+                    ));
+                }
+                let cost = upgrade_floors_cost(b.kind, b.w, b.h, b.floors, target_floors);
+                self.funds -= cost;
+                self.buildings[idx].floors = target_floors;
+                Ok(())
             }
             Command::Bulldoze { x, y } => {
-                let mut tile = *self
+                let tile = *self
                     .get_tile(x, y)
                     .ok_or_else(|| format!("out of bounds: ({x}, {y})"))?;
-                tile = if tile.kind == TileKind::Bridge {
+                if let Some(id) = tile.building_id {
+                    if let Some(pos) = self.buildings.iter().position(|b| b.id == id) {
+                        let b = self.buildings.remove(pos);
+                        let restore_water = matches!(b.kind, TileKind::Bridge | TileKind::HydroDam);
+                        for dy in 0..(b.h as usize) {
+                            for dx in 0..(b.w as usize) {
+                                let idx = (b.y + dy) * self.width + (b.x + dx);
+                                let old = self.tiles[idx];
+                                self.tiles[idx] = if restore_water {
+                                    Tile {
+                                        kind: TileKind::Water,
+                                        elevation: old.elevation,
+                                        water_depth: old.water_depth,
+                                        ..Tile::default()
+                                    }
+                                } else {
+                                    Tile {
+                                        elevation: old.elevation,
+                                        ..Tile::default()
+                                    }
+                                };
+                            }
+                        }
+                        return Ok(());
+                    }
+                }
+                let new_tile = if matches!(tile.kind, TileKind::Bridge | TileKind::HydroDam) {
                     Tile {
                         kind: TileKind::Water,
                         elevation: tile.elevation,
@@ -51,7 +202,7 @@ impl World {
                         ..Tile::default()
                     }
                 };
-                self.set_tile(x, y, tile)
+                self.set_tile(x, y, new_tile)
             }
             Command::Step { ticks } => {
                 self.step(ticks);
