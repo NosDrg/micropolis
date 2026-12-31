@@ -259,6 +259,17 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, String)>
     Some((method, path, body_str))
 }
 
+fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut width: usize = 256;
@@ -328,7 +339,8 @@ fn main() {
         let Some((method, path, body)) = read_http_request(&mut stream) else {
             continue;
         };
-        match (method.as_str(), path.as_str()) {
+        let (route, query) = path.split_once('?').unwrap_or((path.as_str(), ""));
+        match (method.as_str(), route) {
             ("GET", "/") | ("GET", "/index.html") => {
                 write_response(
                     &mut stream,
@@ -352,6 +364,57 @@ fn main() {
                 };
                 let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
                 write_response(&mut stream, "200 OK", "application/json", json.as_bytes());
+            }
+            ("GET", "/api/building") => {
+                let Some(id_str) = query_param(query, "id") else {
+                    let json = serde_json::to_string(&ErrorResponse {
+                        ok: false,
+                        error: "missing id query parameter".to_string(),
+                    })
+                    .unwrap();
+                    write_response(&mut stream, "400 Bad Request", "application/json", json.as_bytes());
+                    continue;
+                };
+                let Ok(id) = id_str.parse::<u32>() else {
+                    let json = serde_json::to_string(&ErrorResponse {
+                        ok: false,
+                        error: "invalid building id".to_string(),
+                    })
+                    .unwrap();
+                    write_response(&mut stream, "400 Bad Request", "application/json", json.as_bytes());
+                    continue;
+                };
+                match session.building_diagnostics(id) {
+                    Some(diag) => {
+                        let json = serde_json::to_string(&diag).unwrap_or_else(|_| "{}".to_string());
+                        write_response(&mut stream, "200 OK", "application/json", json.as_bytes());
+                    }
+                    None => {
+                        let json = serde_json::to_string(&ErrorResponse {
+                            ok: false,
+                            error: format!("building {id} not found"),
+                        })
+                        .unwrap();
+                        write_response(&mut stream, "404 Not Found", "application/json", json.as_bytes());
+                    }
+                }
+            }
+            ("GET", "/api/overlay") => {
+                let layer = query_param(query, "layer").unwrap_or("");
+                match session.overlay_data(layer) {
+                    Some(data) => {
+                        let json = serde_json::to_string(&data).unwrap_or_else(|_| "{}".to_string());
+                        write_response(&mut stream, "200 OK", "application/json", json.as_bytes());
+                    }
+                    None => {
+                        let json = serde_json::to_string(&ErrorResponse {
+                            ok: false,
+                            error: format!("unknown overlay layer: {layer}"),
+                        })
+                        .unwrap();
+                        write_response(&mut stream, "400 Bad Request", "application/json", json.as_bytes());
+                    }
+                }
             }
             ("GET", "/api/save") => match session.to_json() {
                 Ok(json) => {

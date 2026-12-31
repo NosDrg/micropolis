@@ -125,6 +125,41 @@ pub struct RegionView {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildingDiagnostics {
+    pub id: u32,
+    pub kind: TileKind,
+    pub status: String,
+    pub powered: bool,
+    pub watered: bool,
+    pub local_pollution: u8,
+    pub local_land_value: u8,
+    pub local_affordability: Option<u8>,
+    pub adjacent_congestion: u8,
+    pub causes: Vec<String>,
+    pub suggestions: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "layer", rename_all = "lowercase")]
+pub enum OverlayData {
+    Power {
+        chunk_size: usize,
+        coarse_w: usize,
+        coarse_h: usize,
+        values: Vec<u8>,
+    },
+    Water {
+        chunk_size: usize,
+        coarse_w: usize,
+        coarse_h: usize,
+        values: Vec<u8>,
+    },
+    Traffic {
+        tiles: Vec<[u32; 3]>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorldSnapshot {
     pub width: usize,
     pub height: usize,
@@ -426,6 +461,229 @@ impl Session {
             },
         }
     }
+
+    pub fn building_diagnostics(&self, building_id: u32) -> Option<BuildingDiagnostics> {
+        let b = self.world.get_building(building_id)?;
+        let (w, h) = (self.world.width, self.world.height);
+        let cx = b.x + (b.w as usize) / 2;
+        let cy = b.y + (b.h as usize) / 2;
+        let local_pollution = self.world.pollution_at(cx, cy);
+        let local_land_value = self.world.land_value_at(cx, cy);
+        let local_affordability = if b.kind == TileKind::ZoneR {
+            Some(sim_core::systems::local_housing_affordability(
+                local_land_value,
+                self.world.tax_rate,
+            ))
+        } else {
+            None
+        };
+
+        let is_drivable = |k: TileKind| {
+            matches!(
+                k,
+                TileKind::Road | TileKind::Avenue | TileKind::Highway | TileKind::Bridge
+            )
+        };
+        let mut adjacent_congestion = 0u8;
+        let (bx, by, bw, bh) = (b.x, b.y, b.w as usize, b.h as usize);
+        if by > 0 {
+            let y = by - 1;
+            for dx in 0..bw {
+                let t = self.world.tiles[y * w + (bx + dx)];
+                if is_drivable(t.kind) {
+                    adjacent_congestion = adjacent_congestion.max(t.congestion);
+                }
+            }
+        }
+        if by + bh < h {
+            let y = by + bh;
+            for dx in 0..bw {
+                let t = self.world.tiles[y * w + (bx + dx)];
+                if is_drivable(t.kind) {
+                    adjacent_congestion = adjacent_congestion.max(t.congestion);
+                }
+            }
+        }
+        if bx > 0 {
+            let x = bx - 1;
+            for dy in 0..bh {
+                let t = self.world.tiles[(by + dy) * w + x];
+                if is_drivable(t.kind) {
+                    adjacent_congestion = adjacent_congestion.max(t.congestion);
+                }
+            }
+        }
+        if bx + bw < w {
+            let x = bx + bw;
+            for dy in 0..bh {
+                let t = self.world.tiles[(by + dy) * w + x];
+                if is_drivable(t.kind) {
+                    adjacent_congestion = adjacent_congestion.max(t.congestion);
+                }
+            }
+        }
+
+        let needs_power = matches!(
+            b.kind,
+            TileKind::ZoneR
+                | TileKind::ZoneC
+                | TileKind::ZoneI
+                | TileKind::School
+                | TileKind::FireStation
+                | TileKind::WaterPump
+                | TileKind::WaterTower
+        );
+        let needs_water = matches!(
+            b.kind,
+            TileKind::ZoneR
+                | TileKind::ZoneC
+                | TileKind::ZoneI
+                | TileKind::School
+                | TileKind::FireStation
+                | TileKind::FireHydrant
+        );
+
+        let mut causes = Vec::new();
+        let mut suggestions = Vec::new();
+
+        if needs_power && !b.powered {
+            causes.push("No power supply".to_string());
+            suggestions.push("Build PowerPlant or connect PowerLine/conductive zones".to_string());
+        }
+        if needs_water && !b.watered {
+            causes.push("No water supply".to_string());
+            suggestions.push("Build WaterPump near water or connect roads/WaterTower".to_string());
+        }
+        if adjacent_congestion >= 100 {
+            causes.push(format!("High adjacent road congestion ({adjacent_congestion})"));
+            suggestions.push("Upgrade road to Avenue/Highway or add alternate routes".to_string());
+        }
+        if matches!(b.kind, TileKind::ZoneR | TileKind::ZoneC) && local_pollution >= 80 {
+            causes.push(format!("High local pollution ({local_pollution})"));
+            suggestions.push("Add Park or move ZoneI/PowerPlant away".to_string());
+        }
+        if let Some(aff) = local_affordability {
+            if aff < 40 {
+                causes.push(format!("Low housing affordability ({aff}/100)"));
+                suggestions.push(
+                    "Lower tax rate or build ZoneR in moderate land-value areas".to_string(),
+                );
+            }
+        }
+        if matches!(b.kind, TileKind::ZoneC | TileKind::ZoneI)
+            && self.world.jobs_available > self.world.workforce
+        {
+            causes.push("City labor shortage (jobs exceed workforce)".to_string());
+            suggestions.push("Build more ZoneR to expand the workforce".to_string());
+        }
+        if b.kind == TileKind::ZoneR
+            && self.world.workforce > 0
+            && self.world.unemployment_rate >= 25
+        {
+            causes.push(format!(
+                "High city unemployment ({}%)",
+                self.world.unemployment_rate
+            ));
+            suggestions.push("Build more powered & watered ZoneC/ZoneI for jobs".to_string());
+        }
+
+        let missing_util = (needs_power && !b.powered) || (needs_water && !b.watered);
+        let status = if missing_util || causes.len() >= 2 {
+            "Declining"
+        } else if causes.len() == 1 {
+            "Stable"
+        } else {
+            "Thriving"
+        }
+        .to_string();
+
+        Some(BuildingDiagnostics {
+            id: b.id,
+            kind: b.kind,
+            status,
+            powered: b.powered,
+            watered: b.watered,
+            local_pollution,
+            local_land_value,
+            local_affordability,
+            adjacent_congestion,
+            causes,
+            suggestions,
+        })
+    }
+
+    pub fn overlay_data(&self, layer: &str) -> Option<OverlayData> {
+        let (w, h) = (self.world.width, self.world.height);
+        let (cw, ch) = (self.world.coarse.width, self.world.coarse.height);
+        match layer {
+            "power" => {
+                let mut values = vec![0u8; cw * ch];
+                for cy in 0..ch {
+                    let y0 = cy * CHUNK_SIZE;
+                    let y1 = (y0 + CHUNK_SIZE).min(h);
+                    for cx in 0..cw {
+                        let x0 = cx * CHUNK_SIZE;
+                        let x1 = (x0 + CHUNK_SIZE).min(w);
+                        let mut mx = 0u8;
+                        for y in y0..y1 {
+                            for x in x0..x1 {
+                                let v = self.world.tiles[y * w + x].voltage;
+                                if v > mx {
+                                    mx = v;
+                                }
+                            }
+                        }
+                        values[cy * cw + cx] = mx;
+                    }
+                }
+                Some(OverlayData::Power {
+                    chunk_size: CHUNK_SIZE,
+                    coarse_w: cw,
+                    coarse_h: ch,
+                    values,
+                })
+            }
+            "water" => {
+                let mut values = vec![0u8; cw * ch];
+                for cy in 0..ch {
+                    let y0 = cy * CHUNK_SIZE;
+                    let y1 = (y0 + CHUNK_SIZE).min(h);
+                    for cx in 0..cw {
+                        let x0 = cx * CHUNK_SIZE;
+                        let x1 = (x0 + CHUNK_SIZE).min(w);
+                        let mut mx = 0u8;
+                        for y in y0..y1 {
+                            for x in x0..x1 {
+                                let v = self.world.tiles[y * w + x].water_pressure;
+                                if v > mx {
+                                    mx = v;
+                                }
+                            }
+                        }
+                        values[cy * cw + cx] = mx;
+                    }
+                }
+                Some(OverlayData::Water {
+                    chunk_size: CHUNK_SIZE,
+                    coarse_w: cw,
+                    coarse_h: ch,
+                    values,
+                })
+            }
+            "traffic" => {
+                let mut tiles = Vec::new();
+                for (idx, t) in self.world.tiles.iter().enumerate() {
+                    if t.traffic > 0 {
+                        let x = (idx % w) as u32;
+                        let y = (idx / w) as u32;
+                        tiles.push([x, y, t.congestion as u32]);
+                    }
+                }
+                Some(OverlayData::Traffic { tiles })
+            }
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -532,5 +790,93 @@ mod tests {
         let mut bad_w: serde_json::Value = serde_json::from_str(&json).unwrap();
         bad_w["data"]["world"]["width"] = serde_json::json!(5);
         assert!(Session::from_json(&bad_w.to_string()).is_err());
+    }
+
+    #[test]
+    fn building_diagnostics_declining_vs_healthy() {
+        // 1) Unpowered & unwatered ZoneR -> Declining with causes & suggestions
+        let mut s_bad = Session::new(32, 32, 501);
+        s_bad.world.funds = 50_000;
+        s_bad
+            .apply_json_command(
+                r#"{"Build": {"x": 4, "y": 4, "w": 6, "h": 6, "floors": 2, "kind": "ZoneR"}}"#,
+            )
+            .unwrap();
+        s_bad.apply_json_command(r#"{"Step": {"ticks": 1}}"#).unwrap();
+        let bad_id = s_bad.world.buildings[0].id;
+        let diag_bad = s_bad.building_diagnostics(bad_id).unwrap();
+        assert_eq!(diag_bad.status, "Declining");
+        assert!(!diag_bad.powered);
+        assert!(!diag_bad.watered);
+        assert!(diag_bad.local_affordability.is_some());
+        assert!(!diag_bad.causes.is_empty());
+        assert!(!diag_bad.suggestions.is_empty());
+        assert!(s_bad.building_diagnostics(9999).is_none());
+
+        // 2) Powered & watered ZoneR with matching jobs -> Thriving
+        let mut s_ok = Session::new(40, 16, 502);
+        s_ok.world.funds = 50_000;
+        s_ok.apply_json_command(SCRIPT).unwrap();
+        let zone_r_id = s_ok
+            .world
+            .buildings
+            .iter()
+            .find(|b| b.kind == TileKind::ZoneR)
+            .unwrap()
+            .id;
+        let diag_ok = s_ok.building_diagnostics(zone_r_id).unwrap();
+        assert!(diag_ok.powered);
+        assert!(diag_ok.watered);
+        assert_eq!(diag_ok.status, "Thriving");
+        assert!(diag_ok.causes.is_empty());
+    }
+
+    #[test]
+    fn overlay_data_power_water_traffic_valid() {
+        let mut s = Session::new(40, 16, 503);
+        s.world.funds = 50_000;
+        s.apply_json_command(SCRIPT).unwrap();
+
+        match s.overlay_data("power").unwrap() {
+            OverlayData::Power {
+                chunk_size,
+                coarse_w,
+                coarse_h,
+                values,
+            } => {
+                assert_eq!(chunk_size, CHUNK_SIZE);
+                assert_eq!(coarse_w, 5);
+                assert_eq!(coarse_h, 2);
+                assert_eq!(values.len(), 10);
+                assert!(values.iter().any(|&v| v > 0));
+            }
+            _ => panic!("expected Power overlay"),
+        }
+
+        match s.overlay_data("water").unwrap() {
+            OverlayData::Water {
+                chunk_size,
+                coarse_w,
+                coarse_h,
+                values,
+            } => {
+                assert_eq!(chunk_size, CHUNK_SIZE);
+                assert_eq!(coarse_w, 5);
+                assert_eq!(coarse_h, 2);
+                assert_eq!(values.len(), 10);
+                assert!(values.iter().any(|&v| v > 0));
+            }
+            _ => panic!("expected Water overlay"),
+        }
+
+        match s.overlay_data("traffic").unwrap() {
+            OverlayData::Traffic { tiles } => {
+                assert!(!tiles.is_empty());
+                assert!(tiles.iter().all(|&[x, y, _]| (x as usize) < 40 && (y as usize) < 16));
+            }
+            _ => panic!("expected Traffic overlay"),
+        }
+
+        assert!(s.overlay_data("unknown").is_none());
     }
 }
