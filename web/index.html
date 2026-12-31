@@ -54,6 +54,13 @@
   #toast.ok { border-color: #3fb950; color: #7ee787; }
   .warn { color: #f85149; }
   .ok-txt { color: #3fb950; }
+  .spark-card { margin-bottom: 8px; }
+  .spark-card:last-child { margin-bottom: 0; }
+  .spark-hdr { display: flex; justify-content: space-between; align-items: baseline; font-size: 11px; margin-bottom: 2px; }
+  .spark-val { font-weight: 700; font-size: 12px; }
+  .spark-delta { font-size: 10px; margin-left: 4px; }
+  .spark-meta { font-size: 10px; color: #8b949e; display: flex; justify-content: space-between; margin-bottom: 2px; }
+  .spark-svg { width: 100%; height: 38px; display: block; background: #161b22; border-radius: 4px; }
 </style>
 </head>
 <body>
@@ -139,6 +146,11 @@
       <div class="grid" id="hud"></div>
     </div>
 
+    <div class="section">
+      <h2>Trends</h2>
+      <div id="sparklines"></div>
+    </div>
+
     <div class="section" id="inspector" style="display:none">
       <h2>Selected Building</h2>
       <div class="grid" id="b-info" style="margin-bottom:8px"></div>
@@ -179,6 +191,121 @@ let panning = false, panStartX = 0, panStartY = 0, camStartX = 0, camStartY = 0;
 let drawing = false, dragStartTile = null, hoverTile = null, ghostRect = null;
 let playing = false, playTimer = null, toastTimer = null;
 let selectedId = null;
+const MAX_HISTORY = 120;
+let metricHistory = [];
+
+function recordMetrics(s) {
+  if (!s) return;
+  const pt = { tick: s.tick, residents: s.residents, funds: s.funds, happiness: s.happiness };
+  if (metricHistory.length > 0) {
+    const last = metricHistory[metricHistory.length - 1];
+    if (s.tick < last.tick) {
+      metricHistory = [pt];
+    } else if (s.tick === last.tick) {
+      metricHistory[metricHistory.length - 1] = pt;
+    } else {
+      metricHistory.push(pt);
+      if (metricHistory.length > MAX_HISTORY) metricHistory.shift();
+    }
+  } else {
+    metricHistory.push(pt);
+  }
+  renderSparklines();
+}
+
+function buildSparkSvg(vals, stroke, fill, fixedDomain, zeroLine) {
+  const W = 200, H = 40, PAD = 4;
+  if (vals.length === 0) {
+    return `<svg class="spark-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none"><line x1="0" y1="${H/2}" x2="${W}" y2="${H/2}" stroke="#30363d" stroke-width="1" stroke-dasharray="3 3"/></svg>`;
+  }
+  let minV = fixedDomain ? fixedDomain[0] : Math.min(...vals);
+  let maxV = fixedDomain ? fixedDomain[1] : Math.max(...vals);
+  const span = maxV - minV;
+  const yOf = v => span === 0 ? H / 2 : (H - PAD) - ((v - minV) / span) * (H - PAD * 2);
+
+  let refLine = '';
+  if (fixedDomain) {
+    const y50 = yOf(50).toFixed(1);
+    refLine = `<line x1="0" y1="${y50}" x2="${W}" y2="${y50}" stroke="#484f58" stroke-width="1" stroke-dasharray="3 3"/>`;
+  } else if (zeroLine && minV < 0 && maxV > 0) {
+    const y0 = yOf(0).toFixed(1);
+    refLine = `<line x1="0" y1="${y0}" x2="${W}" y2="${y0}" stroke="#484f58" stroke-width="1" stroke-dasharray="3 3"/>`;
+  }
+
+  if (vals.length === 1) {
+    const y = yOf(vals[0]).toFixed(1);
+    return `<svg class="spark-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${refLine}<line x1="0" y1="${y}" x2="${W}" y2="${y}" stroke="${stroke}" stroke-width="1.5" stroke-opacity="0.5"/><circle cx="${W - 4}" cy="${y}" r="2.5" fill="${stroke}"/></svg>`;
+  }
+
+  const pts = vals.map((v, i) => {
+    const x = ((i / (vals.length - 1)) * W).toFixed(1);
+    const y = yOf(v).toFixed(1);
+    return `${x},${y}`;
+  });
+  const polyPts = pts.join(' ');
+  const areaPts = `0,${H} ${polyPts} ${W},${H}`;
+  return `<svg class="spark-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${refLine}<polygon points="${areaPts}" fill="${fill}"/><polyline points="${polyPts}" fill="none" stroke="${stroke}" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round"/></svg>`;
+}
+
+function renderSparklines() {
+  const el = document.getElementById('sparklines');
+  if (!el) return;
+  const n = metricHistory.length;
+  const cur = n > 0 ? metricHistory[n - 1] : { residents: 0, funds: 0, happiness: 0 };
+  const prev = n > 1 ? metricHistory[n - 2] : cur;
+
+  const specs = [
+    {
+      label: 'Residents',
+      vals: metricHistory.map(p => p.residents),
+      cur: cur.residents,
+      delta: cur.residents - prev.residents,
+      fmt: v => v.toLocaleString(),
+      stroke: '#38bdf8',
+      fill: 'rgba(56,189,248,0.18)',
+      fixed: null,
+      zeroLine: false
+    },
+    {
+      label: 'Funds',
+      vals: metricHistory.map(p => p.funds),
+      cur: cur.funds,
+      delta: cur.funds - prev.funds,
+      fmt: v => '$' + v.toLocaleString(),
+      stroke: cur.funds < 0 ? '#f85149' : '#3fb950',
+      fill: cur.funds < 0 ? 'rgba(248,81,73,0.18)' : 'rgba(63,185,80,0.18)',
+      fixed: null,
+      zeroLine: true
+    },
+    {
+      label: 'Happiness',
+      vals: metricHistory.map(p => p.happiness),
+      cur: cur.happiness,
+      delta: cur.happiness - prev.happiness,
+      fmt: v => v + '/100',
+      stroke: '#bc8cff',
+      fill: 'rgba(188,140,255,0.18)',
+      fixed: [0, 100],
+      zeroLine: false
+    }
+  ];
+
+  el.innerHTML = specs.map(s => {
+    const minV = s.vals.length ? Math.min(...s.vals) : 0;
+    const maxV = s.vals.length ? Math.max(...s.vals) : 0;
+    const dSign = s.delta > 0 ? '+' : '';
+    const dCls = s.delta > 0 ? 'ok-txt' : (s.delta < 0 ? 'warn' : '');
+    const svg = buildSparkSvg(s.vals, s.stroke, s.fill, s.fixed, s.zeroLine);
+    return `<div class="spark-card">
+      <div class="spark-hdr">
+        <span style="color:#8b949e">${s.label}</span>
+        <span><span class="spark-val">${s.fmt(s.cur)}</span><span class="spark-delta ${dCls}">(${dSign}${s.delta.toLocaleString()})</span></span>
+      </div>
+      <div class="spark-meta"><span>min ${s.fmt(minV)}</span><span>max ${s.fmt(maxV)}</span></div>
+      ${svg}
+    </div>`;
+  }).join('');
+}
 
 const canvas = document.getElementById('map');
 const ctx = canvas.getContext('2d');
@@ -327,6 +454,7 @@ async function init() {
   terrain = await (await fetch('/api/terrain')).json();
   const data = await (await fetch('/api/snapshot')).json();
   snapshot = data.snapshot; summary = data.summary;
+  recordMetrics(summary);
   resize();
   resetView();
   updateHUD();
@@ -339,6 +467,7 @@ async function postCommand(cmd, okMsg = null) {
   });
   const data = await res.json();
   snapshot = data.snapshot; summary = data.summary;
+  recordMetrics(summary);
   if (!data.ok && data.error) showToast(data.error, 'err');
   else if (okMsg) showToast(okMsg, 'ok');
   updateHUD();
@@ -402,6 +531,8 @@ async function handleLoadFile(input) {
     snapshot = data.snapshot;
     summary = data.summary;
     selectedId = null;
+    metricHistory = [];
+    recordMetrics(summary);
     updateHUD();
     updateInspector();
     resetView();
