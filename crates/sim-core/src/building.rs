@@ -25,6 +25,20 @@ pub struct Building {
     pub hydro_output: u32,
     #[serde(default)]
     pub damage: u8,
+    #[serde(default)]
+    pub health_coverage: u8,
+    #[serde(default)]
+    pub employed: u32,
+    #[serde(default)]
+    pub assigned_workers: u32,
+    #[serde(default)]
+    pub jobs_available: u32,
+    #[serde(default)]
+    pub covered_residents: u32,
+    #[serde(default)]
+    pub patient_capacity: u32,
+    #[serde(default)]
+    pub service_quality: u8,
 }
 
 impl Building {

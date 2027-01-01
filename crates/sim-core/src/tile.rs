@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
 
+pub const FLAG_POWER_LINE: u8 = 1 << 0;
+pub const FLAG_WATER_PIPE: u8 = 1 << 1;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum TileKind {
     #[default]
@@ -45,6 +48,8 @@ pub struct Tile {
     pub has_power_line: bool,
     #[serde(default)]
     pub has_water_pipe: bool,
+    #[serde(default)]
+    pub utility_flags: u8,
 }
 
 pub fn is_service_active(tile: &Tile) -> bool {

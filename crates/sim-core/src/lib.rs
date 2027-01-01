@@ -14,7 +14,7 @@ pub use building::{
     validate_footprint, Building,
 };
 pub use command::Command;
-pub use tile::{Tile, TileKind};
+pub use tile::{Tile, TileKind, FLAG_POWER_LINE, FLAG_WATER_PIPE};
 pub use traffic::Commuter;
 pub use weather::Season;
 pub use world::{CoarseGrid, SaveFile, StepTimings, World, CHUNK_SIZE, SAVE_VERSION};
@@ -3418,6 +3418,291 @@ mod tests {
         orig.step(30);
         reloaded.step(30);
 
+        assert_eq!(orig.to_json().unwrap(), reloaded.to_json().unwrap());
+    }
+
+    #[test]
+    fn overlapping_powerline_waterpipe_and_road_shared_flags() {
+        let mut w = World::new(64, 32, 1201);
+        w.funds = 1_000_000;
+        w.apply_command(Command::Build {
+            x: 0,
+            y: 0,
+            w: 4,
+            h: 32,
+            floors: 1,
+            kind: TileKind::Water,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 4,
+            y: 4,
+            w: 12,
+            h: 12,
+            floors: 1,
+            kind: TileKind::PowerPlant,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 4,
+            y: 16,
+            w: 6,
+            h: 6,
+            floors: 1,
+            kind: TileKind::WaterPump,
+        })
+        .unwrap();
+        // Vertical Road at x=20..24
+        w.apply_command(Command::Build {
+            x: 20,
+            y: 0,
+            w: 4,
+            h: 28,
+            floors: 1,
+            kind: TileKind::Road,
+        })
+        .unwrap();
+
+        // Draw PowerLine AND WaterPipe directly on top of each other along y=16, x=10..30 crossing the Road!
+        w.apply_command(Command::Build {
+            x: 10,
+            y: 16,
+            w: 20,
+            h: 1,
+            floors: 1,
+            kind: TileKind::PowerLine,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 10,
+            y: 16,
+            w: 20,
+            h: 1,
+            floors: 1,
+            kind: TileKind::WaterPipe,
+        })
+        .unwrap();
+
+        let shared_road = w.get_tile(21, 16).unwrap();
+        assert_eq!(shared_road.kind, TileKind::Road);
+        assert_ne!(shared_road.utility_flags & FLAG_POWER_LINE, 0);
+        assert_ne!(shared_road.utility_flags & FLAG_WATER_PIPE, 0);
+
+        let shared_corridor = w.get_tile(17, 16).unwrap();
+        assert_ne!(shared_corridor.utility_flags & FLAG_POWER_LINE, 0);
+        assert_ne!(shared_corridor.utility_flags & FLAG_WATER_PIPE, 0);
+
+        // Place ZoneR at (30, 14, 6x6) receiving both power and water across the shared corridor
+        w.apply_command(Command::Build {
+            x: 30,
+            y: 14,
+            w: 6,
+            h: 6,
+            floors: 2,
+            kind: TileKind::ZoneR,
+        })
+        .unwrap();
+
+        w.step(1);
+        let zr = w.buildings.iter().find(|b| b.kind == TileKind::ZoneR).unwrap();
+        assert!(zr.powered, "power should propagate through shared utility_flags corridor");
+        assert!(zr.watered, "water should propagate through shared utility_flags corridor");
+    }
+
+    #[test]
+    fn bidirectional_zone_r_zone_i_hospital_metrics() {
+        let mut w = World::new(64, 32, 1202);
+        w.funds = 2_000_000;
+        w.apply_command(Command::Build {
+            x: 0,
+            y: 0,
+            w: 4,
+            h: 32,
+            floors: 1,
+            kind: TileKind::Water,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 4,
+            y: 0,
+            w: 12,
+            h: 12,
+            floors: 1,
+            kind: TileKind::PowerPlant,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 4,
+            y: 12,
+            w: 6,
+            h: 6,
+            floors: 1,
+            kind: TileKind::WaterPump,
+        })
+        .unwrap();
+        // Horizontal Road + shared PowerLine along y=12 from x=10..50
+        w.apply_command(Command::Build {
+            x: 10,
+            y: 12,
+            w: 40,
+            h: 4,
+            floors: 1,
+            kind: TileKind::Road,
+        })
+        .unwrap();
+        w.apply_command(Command::Build {
+            x: 10,
+            y: 12,
+            w: 40,
+            h: 1,
+            floors: 1,
+            kind: TileKind::PowerLine,
+        })
+        .unwrap();
+        // ZoneR at y=3..11 (1 empty tile gap at y=11 from Road at y=12 => 2-tile road access!)
+        w.apply_command(Command::Build {
+            x: 18,
+            y: 3,
+            w: 8,
+            h: 8,
+            floors: 2,
+            kind: TileKind::ZoneR,
+        })
+        .unwrap();
+        // ZoneI touching Road at y=4..12
+        w.apply_command(Command::Build {
+            x: 26,
+            y: 4,
+            w: 8,
+            h: 8,
+            floors: 2,
+            kind: TileKind::ZoneI,
+        })
+        .unwrap();
+        // Hospital touching Road at y=4..12
+        w.apply_command(Command::Build {
+            x: 34,
+            y: 4,
+            w: 8,
+            h: 8,
+            floors: 2,
+            kind: TileKind::Hospital,
+        })
+        .unwrap();
+
+        w.step(30);
+        let zr = w.buildings.iter().find(|b| b.kind == TileKind::ZoneR).unwrap();
+        let zi = w.buildings.iter().find(|b| b.kind == TileKind::ZoneI).unwrap();
+        let hosp = w.buildings.iter().find(|b| b.kind == TileKind::Hospital).unwrap();
+
+        assert!(w.residents > 0);
+        assert!(zr.health_coverage > 0, "ZoneR should have positive health_coverage");
+        assert!(zr.employed > 0, "ZoneR (1 tile from road) should have employed > 0");
+        assert!(
+            zi.assigned_workers > 0 && zi.assigned_workers <= zi.jobs_available,
+            "ZoneI assigned_workers ({}) should be in 1..={}",
+            zi.assigned_workers,
+            zi.jobs_available
+        );
+        assert!(hosp.covered_residents > 0, "Hospital should track covered_residents");
+        assert!(hosp.service_quality > 0, "Hospital should track service_quality");
+    }
+
+    #[test]
+    fn save_load_v3_determinism_utility_flags_and_bidirectional_metrics() {
+        let mut orig = World::new(64, 32, 1203);
+        orig.funds = 2_000_000;
+        orig.apply_command(Command::Build {
+            x: 0,
+            y: 0,
+            w: 4,
+            h: 32,
+            floors: 1,
+            kind: TileKind::Water,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 4,
+            y: 0,
+            w: 12,
+            h: 12,
+            floors: 1,
+            kind: TileKind::PowerPlant,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 4,
+            y: 12,
+            w: 6,
+            h: 6,
+            floors: 1,
+            kind: TileKind::WaterPump,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 10,
+            y: 12,
+            w: 40,
+            h: 4,
+            floors: 1,
+            kind: TileKind::Road,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 10,
+            y: 12,
+            w: 24,
+            h: 1,
+            floors: 1,
+            kind: TileKind::PowerLine,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 10,
+            y: 12,
+            w: 24,
+            h: 1,
+            floors: 1,
+            kind: TileKind::WaterPipe,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 18,
+            y: 3,
+            w: 8,
+            h: 8,
+            floors: 2,
+            kind: TileKind::ZoneR,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 26,
+            y: 4,
+            w: 8,
+            h: 8,
+            floors: 2,
+            kind: TileKind::ZoneI,
+        })
+        .unwrap();
+        orig.apply_command(Command::Build {
+            x: 34,
+            y: 4,
+            w: 8,
+            h: 8,
+            floors: 2,
+            kind: TileKind::Hospital,
+        })
+        .unwrap();
+
+        orig.step(10);
+        let saved = orig.to_json().unwrap();
+        assert!(saved.contains("\"version\":3"));
+        let mut reloaded = World::from_json(&saved).unwrap();
+
+        orig.step(30);
+        reloaded.step(30);
+
+        assert_eq!(orig.buildings, reloaded.buildings);
         assert_eq!(orig.to_json().unwrap(), reloaded.to_json().unwrap());
     }
 }

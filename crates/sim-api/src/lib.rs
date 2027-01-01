@@ -151,6 +151,13 @@ pub struct BuildingDiagnostics {
     pub local_land_value: u8,
     pub local_affordability: Option<u8>,
     pub adjacent_congestion: u8,
+    pub health_coverage: u8,
+    pub employed: u32,
+    pub assigned_workers: u32,
+    pub jobs_available: u32,
+    pub covered_residents: u32,
+    pub patient_capacity: u32,
+    pub service_quality: u8,
     pub causes: Vec<String>,
     pub suggestions: Vec<String>,
 }
@@ -654,6 +661,12 @@ impl Session {
             ));
             suggestions.push("Build more powered & watered ZoneC/ZoneI for jobs".to_string());
         }
+        if matches!(b.kind, TileKind::ZoneR | TileKind::ZoneC | TileKind::ZoneI)
+            && !sim_core::traffic::building_has_road_access(&self.world, b)
+        {
+            causes.push("No road access within 2 tiles".to_string());
+            suggestions.push("Build a Road/Avenue within 2 tiles of this building".to_string());
+        }
         if b.kind == TileKind::ZoneR
             && !sim_core::systems::is_zone_r_covered_by_hospital(&self.world, b)
         {
@@ -694,6 +707,13 @@ impl Session {
             local_land_value,
             local_affordability,
             adjacent_congestion,
+            health_coverage: b.health_coverage,
+            employed: b.employed,
+            assigned_workers: b.assigned_workers,
+            jobs_available: b.jobs_available,
+            covered_residents: b.covered_residents,
+            patient_capacity: b.patient_capacity,
+            service_quality: b.service_quality,
             causes,
             suggestions,
         })

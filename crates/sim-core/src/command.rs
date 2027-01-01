@@ -4,7 +4,7 @@ use crate::building::{
     build_cost, max_floors, repair_cost, unit_cost, upgrade_floors_cost, validate_footprint,
     Building,
 };
-use crate::tile::{Tile, TileKind};
+use crate::tile::{Tile, TileKind, FLAG_POWER_LINE, FLAG_WATER_PIPE};
 use crate::world::{World, MAX_DEBT};
 
 pub const MAX_AUTO_FLATTEN_DIFF: u8 = 6;
@@ -81,10 +81,16 @@ impl World {
                     ));
                 }
 
-                // Seamless PowerLine / WaterPipe placement: auto-skip existing same-kind tiles & allow road crossings
+                // Seamless PowerLine / WaterPipe placement: shared utility_flags layer allows
+                // overlapping PowerLine + WaterPipe + Road/Avenue/Highway/Bridge without error.
                 if matches!(kind, TileKind::PowerLine | TileKind::WaterPipe) {
                     let is_power = kind == TileKind::PowerLine;
-                    let mut new_road_crossings: Vec<usize> = Vec::new();
+                    let flag = if is_power {
+                        FLAG_POWER_LINE
+                    } else {
+                        FLAG_WATER_PIPE
+                    };
+                    let mut new_shared_tiles: Vec<usize> = Vec::new();
                     let mut new_empty_tiles: Vec<(usize, usize)> = Vec::new();
 
                     for dy in 0..h_usize {
@@ -95,6 +101,7 @@ impl World {
                             let tile = self.tiles[idx];
 
                             let already_present = tile.kind == kind
+                                || (tile.utility_flags & flag != 0)
                                 || (is_power && tile.has_power_line)
                                 || (!is_power && tile.has_water_pipe);
                             if already_present {
@@ -107,8 +114,10 @@ impl World {
                                     | TileKind::Avenue
                                     | TileKind::Highway
                                     | TileKind::Bridge
+                                    | TileKind::PowerLine
+                                    | TileKind::WaterPipe
                             ) {
-                                new_road_crossings.push(idx);
+                                new_shared_tiles.push(idx);
                                 continue;
                             }
 
@@ -126,14 +135,15 @@ impl World {
                         }
                     }
 
-                    let new_count = new_road_crossings.len() + new_empty_tiles.len();
+                    let new_count = new_shared_tiles.len() + new_empty_tiles.len();
                     if new_count == 0 {
                         return Ok(());
                     }
 
                     self.funds -= unit_cost(kind) * (new_count as i64);
 
-                    for idx in new_road_crossings {
+                    for idx in new_shared_tiles {
+                        self.tiles[idx].utility_flags |= flag;
                         if is_power {
                             self.tiles[idx].has_power_line = true;
                         } else {
@@ -181,11 +191,24 @@ impl World {
                                 water_storage: 0,
                                 hydro_output: 0,
                                 damage: 0,
+                                health_coverage: 0,
+                                employed: 0,
+                                assigned_workers: 0,
+                                jobs_available: 0,
+                                covered_residents: 0,
+                                patient_capacity: 0,
+                                service_quality: 0,
                             });
                             for &(tx, ty) in &new_empty_tiles[seg_start..seg_end] {
                                 let idx = ty * self.width + tx;
                                 self.tiles[idx].kind = kind;
                                 self.tiles[idx].building_id = Some(id);
+                                self.tiles[idx].utility_flags |= flag;
+                                if is_power {
+                                    self.tiles[idx].has_power_line = true;
+                                } else {
+                                    self.tiles[idx].has_water_pipe = true;
+                                }
                             }
                             seg_start = seg_end;
                         }
@@ -331,6 +354,13 @@ impl World {
                     water_storage: 0,
                     hydro_output: 0,
                     damage: 0,
+                    health_coverage: 0,
+                    employed: 0,
+                    assigned_workers: 0,
+                    jobs_available: 0,
+                    covered_residents: 0,
+                    patient_capacity: 0,
+                    service_quality: 0,
                 });
 
                 for dy in 0..h_usize {

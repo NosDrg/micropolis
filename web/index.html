@@ -1427,6 +1427,15 @@ function updateInspector() {
       rows.push(['Affordability', diag.local_affordability + '/100']);
     }
     rows.push(['Adj. Congest.', diag.adjacent_congestion]);
+    if (b.kind === 'ZoneR') {
+      rows.push(['Health Cov.', (diag.health_coverage || 0) + '%']);
+      rows.push(['Employed', (diag.employed || 0).toLocaleString()]);
+    } else if (b.kind === 'ZoneC' || b.kind === 'ZoneI') {
+      rows.push(['Workers', `${(diag.assigned_workers || 0).toLocaleString()} / ${(diag.jobs_available || 0).toLocaleString()}`]);
+    } else if (b.kind === 'Hospital') {
+      rows.push(['Patients', `${(diag.covered_residents || 0).toLocaleString()} / ${(diag.patient_capacity || 0).toLocaleString()}`]);
+      rows.push(['Quality', (diag.service_quality || 0) + '%']);
+    }
   }
   document.getElementById('b-info').innerHTML = rows.map(
     ([k, v]) => `<div class="stat"><span>${k}</span><span>${v}</span></div>`

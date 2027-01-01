@@ -107,7 +107,8 @@ fn manhattan(a: (usize, usize), b: (usize, usize)) -> u32 {
     (a.0.abs_diff(b.0) + a.1.abs_diff(b.1)) as u32
 }
 
-/// Deterministically pick the first drivable perimeter tile of a building (top, bottom, left, right in index order).
+/// Deterministically pick the first drivable road tile within a 2-tile margin of a building
+/// (ring 1 direct perimeter first, then ring 2 — matching the 2-tile power/water pickup margin).
 fn building_entry_tile(
     world: &World,
     bx: usize,
@@ -116,43 +117,57 @@ fn building_entry_tile(
     bh: usize,
 ) -> Option<usize> {
     let (w, h) = (world.width, world.height);
-    if by > 0 {
-        let y = by - 1;
-        for dx in 0..bw {
-            let idx = y * w + (bx + dx);
-            if is_passable_road(&world.tiles[idx]) {
-                return Some(idx);
+    for margin in 1usize..=2 {
+        if by >= margin {
+            let y = by - margin;
+            let x0 = bx.saturating_sub(margin - 1);
+            let x1 = (bx + bw + (margin - 1)).min(w);
+            for x in x0..x1 {
+                let idx = y * w + x;
+                if is_passable_road(&world.tiles[idx]) {
+                    return Some(idx);
+                }
             }
         }
-    }
-    if by + bh < h {
-        let y = by + bh;
-        for dx in 0..bw {
-            let idx = y * w + (bx + dx);
-            if is_passable_road(&world.tiles[idx]) {
-                return Some(idx);
+        if by + bh + (margin - 1) < h {
+            let y = by + bh + (margin - 1);
+            let x0 = bx.saturating_sub(margin - 1);
+            let x1 = (bx + bw + (margin - 1)).min(w);
+            for x in x0..x1 {
+                let idx = y * w + x;
+                if is_passable_road(&world.tiles[idx]) {
+                    return Some(idx);
+                }
             }
         }
-    }
-    if bx > 0 {
-        let x = bx - 1;
-        for dy in 0..bh {
-            let idx = (by + dy) * w + x;
-            if is_passable_road(&world.tiles[idx]) {
-                return Some(idx);
+        if bx >= margin {
+            let x = bx - margin;
+            let y0 = by.saturating_sub(margin - 1);
+            let y1 = (by + bh + (margin - 1)).min(h);
+            for y in y0..y1 {
+                let idx = y * w + x;
+                if is_passable_road(&world.tiles[idx]) {
+                    return Some(idx);
+                }
             }
         }
-    }
-    if bx + bw < w {
-        let x = bx + bw;
-        for dy in 0..bh {
-            let idx = (by + dy) * w + x;
-            if is_passable_road(&world.tiles[idx]) {
-                return Some(idx);
+        if bx + bw + (margin - 1) < w {
+            let x = bx + bw + (margin - 1);
+            let y0 = by.saturating_sub(margin - 1);
+            let y1 = (by + bh + (margin - 1)).min(h);
+            for y in y0..y1 {
+                let idx = y * w + x;
+                if is_passable_road(&world.tiles[idx]) {
+                    return Some(idx);
+                }
             }
         }
     }
     None
+}
+
+pub fn building_has_road_access(world: &World, b: &crate::building::Building) -> bool {
+    building_entry_tile(world, b.x, b.y, b.w as usize, b.h as usize).is_some()
 }
 
 fn find_road_path_idx_stamped(
@@ -360,6 +375,8 @@ pub fn update_traffic(world: &mut World) {
     let mut active_routes: Vec<(u32, (usize, usize), u32, u32, Vec<usize>)> =
         Vec::with_capacity(homes.len());
     let mut reachable_employed: u32 = 0;
+    let mut home_employed: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut work_assigned: BTreeMap<u32, u32> = BTreeMap::new();
 
     if !workplaces.is_empty() {
         for (i, &(home_id, home_pos, residents, start_idx)) in homes.iter().enumerate() {
@@ -380,6 +397,8 @@ pub fn update_traffic(world: &mut World) {
                     let take = commuters.min(wp.remaining_jobs);
                     wp.remaining_jobs -= take;
                     reachable_employed = reachable_employed.saturating_add(take);
+                    *home_employed.entry(home_id).or_insert(0) += take;
+                    *work_assigned.entry(dst_id).or_insert(0) += take;
                 }
                 active_routes.push((home_id, home_pos, residents, dst_id, path));
                 continue;
@@ -413,6 +432,8 @@ pub fn update_traffic(world: &mut World) {
                     let take = commuters.min(wp.remaining_jobs);
                     wp.remaining_jobs -= take;
                     reachable_employed = reachable_employed.saturating_add(take);
+                    *home_employed.entry(home_id).or_insert(0) += take;
+                    *work_assigned.entry(dst_id).or_insert(0) += take;
                 }
                 route_cache.insert(
                     home_id,
@@ -433,6 +454,15 @@ pub fn update_traffic(world: &mut World) {
     }
 
     world.reachable_employed = reachable_employed;
+    for b in &mut world.buildings {
+        match b.kind {
+            TileKind::ZoneR => b.employed = home_employed.get(&b.id).copied().unwrap_or(0),
+            TileKind::ZoneC | TileKind::ZoneI => {
+                b.assigned_workers = work_assigned.get(&b.id).copied().unwrap_or(0);
+            }
+            _ => {}
+        }
+    }
 
     if active_routes.is_empty() {
         world.avg_congestion = 0;

@@ -1,7 +1,7 @@
 use rand::Rng;
 
 use crate::building::Building;
-use crate::tile::TileKind;
+use crate::tile::{TileKind, FLAG_POWER_LINE, FLAG_WATER_PIPE};
 use crate::world::World;
 
 pub const PLANT_CAPACITY: u32 = 20_000;
@@ -100,11 +100,11 @@ fn is_water_conductive(kind: TileKind) -> bool {
 }
 
 fn is_power_conductive_tile(t: &crate::tile::Tile) -> bool {
-    is_power_conductive(t.kind) || t.has_power_line
+    is_power_conductive(t.kind) || t.has_power_line || (t.utility_flags & FLAG_POWER_LINE != 0)
 }
 
 fn is_water_conductive_tile(t: &crate::tile::Tile) -> bool {
-    is_water_conductive(t.kind) || t.has_water_pipe
+    is_water_conductive(t.kind) || t.has_water_pipe || (t.utility_flags & FLAG_WATER_PIPE != 0)
 }
 
 fn consumer_tier(kind: TileKind) -> u8 {
@@ -357,7 +357,7 @@ pub fn update_power(world: &mut World) {
                     }
                     let drop = if cur_bid.is_some() && cur_bid == nt.building_id {
                         0
-                    } else if nt.has_power_line {
+                    } else if nt.has_power_line || (nt.utility_flags & FLAG_POWER_LINE != 0) {
                         DROP_LINE
                     } else {
                         match nt.kind {
@@ -718,7 +718,9 @@ pub fn update_water(world: &mut World) {
                     continue;
                 }
                 let nt_kind = world.tiles[ni].kind;
-                let is_pipe = nt_kind == TileKind::WaterPipe || world.tiles[ni].has_water_pipe;
+                let is_pipe = nt_kind == TileKind::WaterPipe
+                    || world.tiles[ni].has_water_pipe
+                    || (world.tiles[ni].utility_flags & FLAG_WATER_PIPE != 0);
                 let drop = if u_bid.is_some() && u_bid == world.tiles[ni].building_id {
                     0
                 } else {
@@ -1143,10 +1145,23 @@ pub fn local_housing_affordability(land_value: u8, tax_rate: u8) -> u8 {
     local_housing_affordability_with_income(income, land_value)
 }
 
-fn compute_hospital_health_coverage(world: &World) -> u8 {
-    // Collect active hospitals with their patient_capacity and coverage radius
-    let mut hospitals: Vec<(u32, usize, usize, usize, u32, u32)> = Vec::new();
-    for b in &world.buildings {
+fn compute_hospital_health_coverage(world: &mut World) -> u8 {
+    // Reset per-building health fields
+    for b in &mut world.buildings {
+        match b.kind {
+            TileKind::ZoneR => b.health_coverage = 0,
+            TileKind::Hospital => {
+                b.covered_residents = 0;
+                b.patient_capacity = 0;
+                b.service_quality = 0;
+            }
+            _ => {}
+        }
+    }
+
+    // Collect active hospitals (bidx, id, cx, cy, rad, cap, covered)
+    let mut hospitals: Vec<(usize, u32, usize, usize, usize, u32, u32)> = Vec::new();
+    for (bidx, b) in world.buildings.iter().enumerate() {
         if b.kind == TileKind::Hospital && b.effective_efficiency() >= 20 {
             let cap = b.scale_by_efficiency(b.area() * (b.floors as u32) * 3);
             if cap == 0 {
@@ -1155,18 +1170,18 @@ fn compute_hospital_health_coverage(world: &World) -> u8 {
             let cx = b.x + (b.w as usize) / 2;
             let cy = b.y + (b.h as usize) / 2;
             let rad = (hospital_radius(b) * (b.effective_efficiency() as usize)) / 100;
-            hospitals.push((b.id, cx, cy, rad, cap, 0));
+            hospitals.push((bidx, b.id, cx, cy, rad, cap, 0));
         }
     }
     if hospitals.is_empty() {
         return 0;
     }
-    hospitals.sort_unstable_by_key(|h| h.0);
+    hospitals.sort_unstable_by_key(|h| h.1);
 
     // Assign each ZoneR to its nearest covering hospital (tie-broken by building_id)
-    let mut assignments: Vec<(u32, Option<usize>)> = Vec::new();
+    let mut assignments: Vec<(usize, u32, Option<usize>)> = Vec::new();
     let mut total_res: u64 = 0;
-    for b in &world.buildings {
+    for (bidx, b) in world.buildings.iter().enumerate() {
         if b.kind == TileKind::ZoneR {
             let res = b.scale_by_health((b.area() * b.floors as u32) / 2);
             if res == 0 {
@@ -1175,31 +1190,42 @@ fn compute_hospital_health_coverage(world: &World) -> u8 {
             total_res += res as u64;
             let rcx = b.x + (b.w as usize) / 2;
             let rcy = b.y + (b.h as usize) / 2;
-            let mut best: Option<(usize, usize)> = None; // (dist, hospital_idx)
-            for (hi, &(_, hcx, hcy, rad, _, _)) in hospitals.iter().enumerate() {
+            let mut best: Option<(usize, usize)> = None; // (dist, hospital_slot)
+            for (hi, &(_, _, hcx, hcy, rad, _, _)) in hospitals.iter().enumerate() {
                 let d = rcx.abs_diff(hcx) + rcy.abs_diff(hcy);
                 if d <= rad && best.is_none_or(|(bd, _)| d < bd) {
                     best = Some((d, hi));
                 }
             }
             if let Some((_, hi)) = best {
-                hospitals[hi].5 = hospitals[hi].5.saturating_add(res);
-                assignments.push((res, Some(hi)));
+                hospitals[hi].6 = hospitals[hi].6.saturating_add(res);
+                assignments.push((bidx, res, Some(hi)));
             } else {
-                assignments.push((res, None));
+                assignments.push((bidx, res, None));
             }
         }
     }
+
+    // Write back Hospital capacity, covered_residents, and service_quality
+    for &(bidx, _, _, _, _, cap, covered) in &hospitals {
+        let quality = ((cap as u64 * 100) / (covered.max(1) as u64)).min(100) as u8;
+        let hb = &mut world.buildings[bidx];
+        hb.patient_capacity = cap;
+        hb.covered_residents = covered;
+        hb.service_quality = quality;
+    }
+
     if total_res == 0 {
         return 0;
     }
 
     let mut weighted_quality: u64 = 0;
-    for (res, assigned) in assignments {
+    for (bidx, res, assigned) in assignments {
         if let Some(hi) = assigned {
-            let (_, _, _, _, cap, covered) = hospitals[hi];
-            let quality = ((cap as u64 * 100) / (covered.max(1) as u64)).min(100);
-            weighted_quality += (res as u64) * quality;
+            let (_, _, _, _, _, cap, covered) = hospitals[hi];
+            let quality = ((cap as u64 * 100) / (covered.max(1) as u64)).min(100) as u8;
+            world.buildings[bidx].health_coverage = quality;
+            weighted_quality += (res as u64) * (quality as u64);
         }
     }
     (weighted_quality / total_res).min(100) as u8
@@ -1215,7 +1241,7 @@ fn recompute_population_and_demand(world: &mut World) {
     let mut has_active_water = false;
     let mut collection_capacity: u32 = 0;
 
-    for b in &world.buildings {
+    for b in &mut world.buildings {
         let floor_area = b.area() * (b.floors as u32);
         match b.kind {
             TileKind::ZoneR => {
@@ -1226,12 +1252,14 @@ fn recompute_population_and_demand(world: &mut World) {
                 let cap = b.scale_by_health(floor_area / 3);
                 c_jobs = c_jobs.saturating_add(cap);
                 let active_cap = b.scale_by_efficiency(floor_area / 3);
+                b.jobs_available = active_cap;
                 active_c_jobs = active_c_jobs.saturating_add(active_cap);
             }
             TileKind::ZoneI => {
                 let cap = b.scale_by_health(floor_area / 2);
                 i_jobs = i_jobs.saturating_add(cap);
                 let active_cap = b.scale_by_efficiency(floor_area / 2);
+                b.jobs_available = active_cap;
                 active_i_jobs = active_i_jobs.saturating_add(active_cap);
             }
             TileKind::GarbageFacility if b.power_ratio >= 20 => {
